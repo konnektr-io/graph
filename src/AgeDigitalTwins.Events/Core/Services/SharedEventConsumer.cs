@@ -19,6 +19,7 @@ public class SharedEventConsumer
     private readonly int _batchSize;
     private readonly TimeSpan _batchInterval;
     private readonly bool _trackLastUpdatedBy;
+    private readonly bool _emitPropertyEventsOnDelete;
 
     // Event processing metrics
     private long _totalEventsProcessed = 0;
@@ -30,7 +31,8 @@ public class SharedEventConsumer
         Uri sourceUri,
         int batchSize = 100,
         TimeSpan? batchInterval = null,
-        bool trackLastUpdatedBy = false
+        bool trackLastUpdatedBy = false,
+        bool emitPropertyEventsOnDelete = false
     )
     {
         _eventQueue = eventQueue;
@@ -39,6 +41,7 @@ public class SharedEventConsumer
         _batchSize = batchSize;
         _batchInterval = batchInterval ?? TimeSpan.FromSeconds(5);
         _trackLastUpdatedBy = trackLastUpdatedBy;
+        _emitPropertyEventsOnDelete = emitPropertyEventsOnDelete;
 
         // Set up batch processing timer
         _batchTimer = new Timer(TriggerBatchProcessing, null, _batchInterval, _batchInterval);
@@ -253,12 +256,7 @@ public class SharedEventConsumer
                     _sourceUri,
                     route.TypeMappings ?? []
                 ),
-                EventFormat.DataHistory => CloudEventFactory.CreateDataHistoryEvents(
-                    eventData,
-                    _sourceUri,
-                    route.TypeMappings ?? [],
-                    _trackLastUpdatedBy
-                ),
+                EventFormat.DataHistory => CreateDataHistoryEvents(eventData, route),
                 EventFormat.Telemetry => CloudEventFactory.CreateTelemetryEvents(
                     eventData,
                     _sourceUri,
@@ -279,6 +277,40 @@ public class SharedEventConsumer
 
             value.AddRange(cloudEvents);
         }
+    }
+
+    /// <summary>
+    /// Builds the Data History events for one route, warning when the opt-in property
+    /// <c>Delete</c> events cannot be synthesized because the replication row carried no
+    /// property image.
+    /// </summary>
+    private List<CloudEvent> CreateDataHistoryEvents(EventData eventData, EventRoute route)
+    {
+        if (
+            _emitPropertyEventsOnDelete
+            && eventData.EventType is EventType.TwinDelete or EventType.RelationshipDelete
+            && !CloudEventFactory.HasReplicaPropertyImage(eventData.OldValue)
+        )
+        {
+            // Without REPLICA IDENTITY FULL the row carries only the identity columns, so the
+            // property values are unknown. Emitting nothing is the only safe choice: a
+            // null-valued Delete row would be indistinguishable from a real value change.
+            _logger.LogWarning(
+                "Cannot emit property Delete events for {EventType} on {TableName} (row {EntityId}): "
+                    + "the replication row carried no property image, is REPLICA IDENTITY FULL set on the table?",
+                eventData.EventType,
+                eventData.TableName,
+                eventData.Id
+            );
+        }
+
+        return CloudEventFactory.CreateDataHistoryEvents(
+            eventData,
+            _sourceUri,
+            route.TypeMappings ?? [],
+            _trackLastUpdatedBy,
+            _emitPropertyEventsOnDelete
+        );
     }
 
     /// <summary>

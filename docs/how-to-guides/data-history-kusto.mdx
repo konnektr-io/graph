@@ -124,6 +124,40 @@ AdtPropertyEvents
 | take 10
 ```
 
+### Step 5 (Optional): Emit property `Delete` events on entity deletion
+
+By default Konnektr emits **only** the lifecycle `Delete` row when a twin or relationship is
+deleted, and the property series stops at the last `Update`. This is what Azure Digital Twins
+does, so it stays the default.
+
+It leaves a hole for any reconstruction that resolves node/edge values from the latest row per
+`(Id, Key)` (the pattern in [Current State Reconstruction](#current-state-reconstruction)):
+after a plain delete those keys keep resolving to the pre-delete value, and a twin re-created
+with the same id inherits every property the new write does not set.
+
+Switch on the opt-in flag to make the property series **self-terminating** — one property
+`Delete` row per property of the deleted entity, written with the delete transaction's
+`TimeStamp`, in addition to the lifecycle row:
+
+```json
+{
+  "Parameters": {
+    "EmitPropertyEventsOnDelete": true
+  }
+}
+```
+
+or `Parameters__EmitPropertyEventsOnDelete=true` in the environment. It is a single global
+switch (one source of truth, next to `Parameters:TrackLastUpdatedBy`); no sink or table change
+is needed. Keep it **off** if you replay or count property events and must match ADT's stream
+exactly, and note the volume: one extra row per property per deleted entity, so a 10 000-twin
+bulk delete becomes 200 000 extra rows.
+
+With the flag on, the `LatestPropertyValues` / point-in-time queries below need no tombstone
+workaround; with it off they still do. The rows are synthesized from the deleted row's
+replication image, so `REPLICA IDENTITY FULL` must be set on the twin and relationship tables —
+without it the image is missing, nothing is emitted, and the events service logs a warning.
+
 ## Data Schema
 
 ### AdtPropertyEvents
@@ -142,6 +176,13 @@ Stores twin and relationship property changes over time.
 | `Value` | dynamic | Property value (supports JSON) |
 | `RelationshipId` | string | Relationship ID (empty for twin properties) |
 | `RelationshipTarget` | string | Target twin ID (empty for twin properties) |
+| `Action` | string | `Create`, `Update` or `Delete` |
+
+> **Note:** The sink has always mapped `Action` (from the event's `action` field). If your
+> `AdtPropertyEvents` table was created by hand from an older copy of this table, confirm the
+> column exists — `.show table AdtPropertyEvents schema` — and add it with
+> `.alter-merge table AdtPropertyEvents add Action:string`. A table missing it rejects the
+> ingestion of every property event.
 
 **Example data:**
 
@@ -205,6 +246,12 @@ AdtPropertyEvents
 | summarize arg_max(TimeStamp, *) by Id, Key
 | project Id, Key, Value, LastUpdate=TimeStamp
 ```
+
+> **Note:** this answers for every `Id` that ever wrote a property — including entities that were
+> deleted, because by default the property series stops at the last `Update`. With
+> `Parameters:EmitPropertyEventsOnDelete` enabled, append `| where Action != 'Delete'` and the
+> series terminates at the delete; with the flag off, join against the lifecycle table instead
+> (as the `AdtGraph()` function below does).
 
 ### Historical State at Specific Time
 

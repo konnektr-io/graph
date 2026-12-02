@@ -287,6 +287,267 @@ public class CloudEventFactoryTests
         Assert.Equal(source, cloudEvent.Source);
     }
 
+    // --- GH #129: opt-in property Delete events on twin/relationship deletion ---
+
+    private static EventData CreateTwinDeleteEventData(string oldValueJson)
+    {
+        return new EventData(Guid.NewGuid().ToString(), "digitaltwins", "Twin")
+        {
+            EventType = EventType.TwinDelete,
+            NewValue = null,
+            OldValue = JsonNode.Parse(oldValueJson)!.AsObject(),
+        };
+    }
+
+    [Fact]
+    public void CreateDataHistoryEvents_TwinDeleteWithProperties_FlagOff_EmitsOnlyLifecycleEvent()
+    {
+        var eventData = CreateTwinDeleteEventData(
+            """{"$dtId": "twin1", "$metadata": {"$model": "model1"}, "temperature": 21.5, "humidity": 40}"""
+        );
+
+        var result = CloudEventFactory.CreateDataHistoryEvents(
+            eventData,
+            new Uri("http://example.com"),
+            [],
+            emitPropertyEventsOnDelete: false
+        );
+
+        Assert.Single(result);
+        Assert.Equal("Konnektr.Graph.Twin.Lifecycle", result[0].Type);
+    }
+
+    [Fact]
+    public void CreateDataHistoryEvents_TwinDeleteWithProperties_FlagOn_EmitsPropertyDeletePerProperty()
+    {
+        var eventData = CreateTwinDeleteEventData(
+            """{"$dtId": "twin1", "$metadata": {"$model": "dtmi:com:example:Thermostat;1"}, "temperature": 21.5, "humidity": 40}"""
+        );
+
+        var result = CloudEventFactory.CreateDataHistoryEvents(
+            eventData,
+            new Uri("http://example.com"),
+            [],
+            emitPropertyEventsOnDelete: true
+        );
+
+        Assert.Equal(3, result.Count);
+
+        // The lifecycle Delete is emitted first, unchanged.
+        Assert.Equal("Konnektr.Graph.Twin.Lifecycle", result[0].Type);
+        Assert.Equal("twin1", result[0].Subject);
+
+        var propertyEvents = result
+            .Skip(1)
+            .ToDictionary(e => (e.Data as JsonObject)!["key"]!.ToString()!);
+        Assert.Equal(
+            new[] { "temperature", "humidity" }.OrderBy(k => k),
+            propertyEvents.Keys.OrderBy(k => k)
+        );
+
+        var temperature = propertyEvents["temperature"];
+        var data = (JsonObject)temperature.Data!;
+        Assert.Equal("Konnektr.Graph.Property.Event", temperature.Type);
+        Assert.Equal("twin1", temperature.Subject);
+        Assert.Equal("Delete", data["action"]?.ToString());
+        Assert.Equal("twin1", data["id"]?.ToString());
+        Assert.Equal("dtmi:com:example:Thermostat;1", data["modelId"]?.ToString());
+        Assert.Equal(21.5, data["value"]!.GetValue<double>());
+        Assert.Equal(eventData.Timestamp, data["timeStamp"]!.GetValue<DateTime>());
+        Assert.Equal(eventData.Timestamp, temperature.Time);
+        // A delete has no source write to attribute.
+        Assert.False(data.ContainsKey("sourceTimeStamp"));
+        // TrackLastUpdatedBy is off → no updatedBy.
+        Assert.False(data.ContainsKey("updatedBy"));
+    }
+
+    [Fact]
+    public void CreateDataHistoryEvents_TwinDelete_FlagOn_NeverEmitsSystemKeys()
+    {
+        var eventData = CreateTwinDeleteEventData(
+            """{"$dtId": "twin1", "$etag": "etag1", "$version": 4, "$metadata": {"$model": "model1", "$lastUpdatedBy": "deleter"}, "temperature": 21.5}"""
+        );
+
+        var result = CloudEventFactory.CreateDataHistoryEvents(
+            eventData,
+            new Uri("http://example.com"),
+            [],
+            emitPropertyEventsOnDelete: true
+        );
+
+        var propertyEvents = result.Where(e => e.Type == "Konnektr.Graph.Property.Event").ToList();
+        Assert.Single(propertyEvents);
+        Assert.Equal("temperature", (propertyEvents[0].Data as JsonObject)!["key"]?.ToString());
+    }
+
+    [Fact]
+    public void CreateDataHistoryEvents_TwinDelete_FlagOn_UpdatedByComesFromTwinLevelMetadata()
+    {
+        var eventData = CreateTwinDeleteEventData(
+            """{"$dtId": "twin1", "$metadata": {"$model": "model1", "$lastUpdatedBy": "deleter", "temperature": {"lastUpdatedBy": "previous-writer"}}, "temperature": 21.5}"""
+        );
+
+        var result = CloudEventFactory.CreateDataHistoryEvents(
+            eventData,
+            new Uri("http://example.com"),
+            [],
+            trackLastUpdatedBy: true,
+            emitPropertyEventsOnDelete: true
+        );
+
+        var propertyEvent = Assert.Single(result, e => e.Type == "Konnektr.Graph.Property.Event");
+        var data = (JsonObject)propertyEvent.Data!;
+        // The per-property entry still names the PREVIOUS writer (GH #127) and must not be used.
+        Assert.Equal("deleter", data["updatedBy"]?.ToString());
+    }
+
+    [Fact]
+    public void CreateDataHistoryEvents_RelationshipDelete_FlagOn_EmitsRelationshipPropertyDeletes()
+    {
+        var eventData = new EventData(Guid.NewGuid().ToString(), "digitaltwins", "Twin")
+        {
+            EventType = EventType.RelationshipDelete,
+            NewValue = null,
+            OldValue = JsonNode
+                .Parse(
+                    """{"$relationshipId": "rel1", "$relationshipName": "contains", "$sourceId": "twin1", "$targetId": "twin2", "$metadata": {"$model": "model1", "$lastUpdatedBy": "deleter"}, "weight": 5, "level": "high"}"""
+                )!
+                .AsObject(),
+        };
+
+        var result = CloudEventFactory.CreateDataHistoryEvents(
+            eventData,
+            new Uri("http://example.com"),
+            [],
+            trackLastUpdatedBy: true,
+            emitPropertyEventsOnDelete: true
+        );
+
+        Assert.Equal(3, result.Count);
+        Assert.Equal("Konnektr.Graph.Relationship.Lifecycle", result[0].Type);
+
+        var propertyEvents = result.Where(e => e.Type == "Konnektr.Graph.Property.Event").ToList();
+        Assert.Equal(2, propertyEvents.Count);
+        foreach (var propertyEvent in propertyEvents)
+        {
+            var data = (JsonObject)propertyEvent.Data!;
+            Assert.Equal("Delete", data["action"]?.ToString());
+            Assert.Equal("twin1", data["id"]?.ToString());
+            Assert.Equal("rel1", data["relationshipId"]?.ToString());
+            Assert.Equal("twin2", data["relationshipTarget"]?.ToString());
+            Assert.Equal("twin1/relationships/rel1", propertyEvent.Subject);
+            Assert.Equal("deleter", data["updatedBy"]?.ToString());
+        }
+
+        Assert.Equal(
+            ["level", "weight"],
+            propertyEvents
+                .Select(e => (e.Data as JsonObject)!["key"]!.ToString()!)
+                .OrderBy(k => k)
+                .ToArray()
+        );
+    }
+
+    [Fact]
+    public void CreateDataHistoryEvents_TwinDelete_FlagOn_TwinWithoutProperties_EmitsOnlyLifecycleEvent()
+    {
+        var eventData = CreateTwinDeleteEventData(
+            """{"$dtId": "twin1", "$metadata": {"$model": "model1"}}"""
+        );
+
+        var result = CloudEventFactory.CreateDataHistoryEvents(
+            eventData,
+            new Uri("http://example.com"),
+            [],
+            emitPropertyEventsOnDelete: true
+        );
+
+        Assert.Single(result);
+        Assert.Equal("Konnektr.Graph.Twin.Lifecycle", result[0].Type);
+        Assert.True(CloudEventFactory.HasReplicaPropertyImage(eventData.OldValue));
+    }
+
+    [Fact]
+    public void CreateDataHistoryEvents_TwinDelete_FlagOn_MissingReplicaImage_EmitsNothingAndDoesNotThrow()
+    {
+        // The publication row carried no property image (table without REPLICA IDENTITY FULL):
+        // emitting null-valued Delete rows would be indistinguishable from a real value change.
+        foreach (var oldValue in new JsonObject?[] { null, new JsonObject() })
+        {
+            var eventData = new EventData(Guid.NewGuid().ToString(), "digitaltwins", "Twin")
+            {
+                EventType = EventType.TwinDelete,
+                NewValue = null,
+                OldValue = oldValue,
+            };
+
+            var propertyEvents = CloudEventFactory.CreatePropertyDeleteEvents(
+                eventData,
+                new Uri("http://example.com"),
+                []
+            );
+
+            Assert.Empty(propertyEvents);
+            Assert.False(CloudEventFactory.HasReplicaPropertyImage(oldValue));
+        }
+    }
+
+    [Fact]
+    public void CreatePropertyDeleteEvents_SharesDeleteTransactionTimestamp_SoItOrdersBeforeRecreate()
+    {
+        var deletedAt = new DateTime(2026, 12, 2, 10, 0, 0, DateTimeKind.Utc);
+        var deleteEvent = CreateTwinDeleteEventData(
+            """{"$dtId": "twin1", "$metadata": {"$model": "model1"}, "a": 1, "b": 2}"""
+        );
+        deleteEvent.Timestamp = deletedAt;
+
+        var recreate = new EventData(Guid.NewGuid().ToString(), "digitaltwins", "Twin")
+        {
+            EventType = EventType.TwinCreate,
+            // A replication INSERT row has no previous image.
+            OldValue = new JsonObject(),
+            NewValue = JsonNode
+                .Parse("""{"$dtId": "twin1", "$metadata": {"$model": "model1"}, "a": 10}""")!
+                .AsObject(),
+            Timestamp = deletedAt.AddMilliseconds(1),
+        };
+
+        var rows = CloudEventFactory
+            .CreateDataHistoryEvents(
+                deleteEvent,
+                new Uri("http://example.com"),
+                [],
+                emitPropertyEventsOnDelete: true
+            )
+            .Concat(
+                CloudEventFactory.CreateDataHistoryEvents(
+                    recreate,
+                    new Uri("http://example.com"),
+                    []
+                )
+            )
+            // Property rows only: the lifecycle rows answer a different question.
+            .Where(e => e.Type == "Konnektr.Graph.Property.Event")
+            .Select(e =>
+            {
+                var data = (JsonObject)e.Data!;
+                return (
+                    Key: data["key"]!.ToString(),
+                    Action: data["action"]!.ToString(),
+                    Timestamp: e.Time!.Value
+                );
+            })
+            .ToList();
+
+        // Latest-per-(Id, Key) resolution: "b" terminates on Delete, "a" is won by the re-create.
+        var latest = rows.GroupBy(r => r.Key)
+            .ToDictionary(g => g.Key, g => g.OrderByDescending(r => r.Timestamp).First());
+
+        Assert.Equal("Delete", latest["b"].Action);
+        Assert.Equal("Create", latest["a"].Action);
+        Assert.True(latest["a"].Timestamp > latest["b"].Timestamp);
+    }
+
     [Fact]
     public void CreateDataHistoryEvents_HandlesTwinCreateEventWithProperties()
     {

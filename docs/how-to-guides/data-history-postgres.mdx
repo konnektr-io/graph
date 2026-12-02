@@ -141,6 +141,22 @@ Configured under `EventSinks:Postgres` as an array (one entry per sink).
 
 Table and schema names are validated as plain SQL identifiers; anything that is not a valid identifier (spaces, quotes, semicolons, leading digits) is rejected at startup.
 
+One setting is **global** rather than per-sink, because it changes the emitted event stream and
+not the ingestion mapping:
+
+| Key | Required | Default | Description |
+|-----|----------|---------|-------------|
+| `Parameters:EmitPropertyEventsOnDelete` | No | `false` | Emit one property `Delete` row per property of a deleted twin/relationship, in addition to the lifecycle `Delete` |
+
+It is off by default because Azure Digital Twins does not emit property events on deletion
+either. Enable it (`Parameters__EmitPropertyEventsOnDelete=true`) when you rebuild the graph from
+Data History: it makes the property series self-terminating, so a twin re-created with the same id
+cannot inherit the previous incarnation's values for the properties the new write does not set.
+The cost is volume — one extra row per property per deleted entity. Rows are synthesized from the
+deleted row's replication image, so `REPLICA IDENTITY FULL` must be set on the twin and
+relationship tables (Konnektr sets it); without it nothing is emitted and the events service logs
+a warning. No sink, table or migration change is required.
+
 ## Data Schema
 
 All timestamps are `timestamptz` (stored in UTC). `value` is `jsonb`, so scalar values are stored as JSON scalars — use `value #>> '{}'` to read them as text.
@@ -169,6 +185,13 @@ Stores twin and relationship property changes over time.
 |------------|----|----------|-----|-------|
 | 2025-01-20 10:30:00+00 | sensor-temp-01 | dtmi:com:example:Sensor;1 | temperature | `72.5` |
 | 2025-01-20 10:31:00+00 | sensor-temp-01 | dtmi:com:example:Sensor;1 | temperature | `73.2` |
+
+By default a property keeps its last `Update` when its twin or relationship is deleted, and the
+`Delete` appears only in the lifecycle table. With `Parameters:EmitPropertyEventsOnDelete`
+enabled, the deletion also writes one `action = 'Delete'` row per property, carrying the removed
+value and the delete transaction's `time_stamp` — so
+`DISTINCT ON (id, key) … ORDER BY time_stamp DESC` terminates instead of resolving a deleted
+entity's old value.
 
 ### adt_twin_lifecycle_events
 
@@ -218,6 +241,11 @@ FROM adt_property_events
 WHERE relationship_id = ''
 ORDER BY id, key, time_stamp DESC;
 ```
+
+> **Note:** without `Parameters:EmitPropertyEventsOnDelete` this also resolves for deleted
+> entities, because the property series stops at the last `Update`. With the flag on, add
+> `AND action <> 'Delete'` to drop them; with the flag off, join `adt_twin_lifecycle_events`
+> instead (see [Historical Graph Reconstruction](#historical-graph-reconstruction)).
 
 ### Historical State at a Specific Time
 
