@@ -83,6 +83,7 @@ In the **Events Service**, when `TrackLastUpdatedBy` is enabled:
 
 - The `SharedEventConsumer` passes `trackLastUpdatedBy: true` to `CloudEventFactory.CreateDataHistoryEvents()`
 - The factory reads `$metadata.$lastUpdatedBy` from the twin's new value and adds an `updatedBy` field to the CloudEvent body
+- For property events it reads the per-property `$metadata.<property>.lastUpdatedBy`. A property **delete** does not refresh that entry (it is absent, or still names the previous writer), so the delete event carries the twin/relationship-level `$metadata.$lastUpdatedBy` written by that same update — the identity of the caller that performed the delete.
 
 **Kusto Sink**: When `TrackLastUpdatedBy` is enabled, the `KustoEventSink` adds an `UpdatedBy` column mapping to the `AdtPropertyEvents` table. This ensures `updatedBy` values are ingested into Kusto for historical querying.
 

@@ -458,6 +458,76 @@ public class EventsIntegrationTests : IClassFixture<EventsFixture>
     }
 
     [Fact]
+    public async Task DeleteDigitalTwinProperty_ShouldGeneratePropertyEventWithDeletingUser()
+    {
+        // Arrange
+        await _fixture.WaitForReplicationHealthy();
+
+        string[] models = [SampleData.DtdlCrater];
+        try
+        {
+            await Client.CreateModelsAsync(models);
+        }
+        catch (Exceptions.ModelAlreadyExistsException)
+        {
+            // Model already exists, ignore
+        }
+
+        var trackingClient = _fixture.ClientWithTrackLastUpdatedBy;
+        var uniqueTwinId = $"crater_{Guid.NewGuid():N}";
+        var digitalTwin = JsonSerializer.Deserialize<AgeDigitalTwins.Models.BasicDigitalTwin>(SampleData.TwinCrater);
+        digitalTwin!.Id = uniqueTwinId;
+        digitalTwin.Contents["diameter"] = 100.0;
+
+        // Create with the standard (non-tracking) client so the property has no per-property
+        // lastUpdatedBy at all — this is the shape the reporter saw: the delete event had an
+        // empty UpdatedBy column because nothing identified the deleter.
+        await Client.CreateOrReplaceDigitalTwinAsync(digitalTwin.Id, digitalTwin);
+
+        TestSink.ClearEvents();
+
+        // Act - remove the property (JSON Patch remove, as ADT clients send it) as a tracked user
+        var patch = new Json.Patch.JsonPatch([
+            Json.Patch.PatchOperation.Remove(Json.Pointer.JsonPointer.Parse("/diameter")),
+        ]);
+        await trackingClient.UpdateDigitalTwinAsync(uniqueTwinId, patch, null, "deleting-user");
+
+        // Assert - poll for the delete property event
+        CloudNative.CloudEvents.CloudEvent? deleteEvent = null;
+        var endTime = DateTime.UtcNow.AddSeconds(30);
+        while (DateTime.UtcNow < endTime)
+        {
+            deleteEvent = TestSink
+                .GetCapturedEvents()
+                .FirstOrDefault(e =>
+                {
+                    var data = e.Data as JsonObject;
+                    return e.Subject == uniqueTwinId
+                        && e.Type == "Konnektr.Graph.Property.Event"
+                        && data?["key"]?.ToString() == "diameter"
+                        && data["action"]?.ToString() == "Delete";
+                });
+            if (deleteEvent is not null)
+                break;
+            await Task.Delay(100);
+        }
+
+        foreach (var evt in TestSink.GetCapturedEvents().Where(e => e.Subject == uniqueTwinId))
+        {
+            _output.WriteLine($"Event: {evt.Type} — {(evt.Data as JsonNode)?.ToJsonString()}");
+        }
+
+        Assert.NotNull(deleteEvent);
+
+        var deleteEventData = deleteEvent.Data as JsonObject;
+        Assert.NotNull(deleteEventData);
+        Assert.Null(deleteEventData["value"]);
+        // The delete event must name the caller that performed the delete — the per-property
+        // $metadata entry is not refreshed by a removal, so it still names "creator-user".
+        Assert.Equal("deleting-user", deleteEventData["updatedBy"]?.ToString());
+    }
+
+    [Fact]
     public async Task CreateRelationship_ShouldGenerateRelationshipLifecycleEvent()
     {
         // Arrange

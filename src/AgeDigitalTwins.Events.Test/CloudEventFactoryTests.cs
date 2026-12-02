@@ -1770,4 +1770,230 @@ public class CloudEventFactoryTests
         Assert.Equal("Delete", data["action"]?.ToString());
         Assert.Equal("deleting-user", data["updatedBy"]?.ToString());
     }
+
+    [Fact]
+    public void CreateDataHistoryEvents_TwinUpdate_PropertyDelete_TrackLastUpdatedBy_UsesTwinLevelUpdatedBy()
+    {
+        // Arrange - a property delete: the twin-level $lastUpdatedBy names the caller that
+        // performed the delete, while $metadata.<property> is left untouched and still names
+        // the PREVIOUS writer (it is not refreshed by a removal).
+        var eventData = new EventData(Guid.NewGuid().ToString(), "digitaltwins", "Twin")
+        {
+            EventType = EventType.TwinUpdate,
+            OldValue = JsonNode
+                .Parse(
+                    @"{
+                    ""$dtId"": ""twin1"",
+                    ""$metadata"": {
+                        ""$model"": ""model1"",
+                        ""$lastUpdateTime"": ""2024-06-17T10:00:00Z"",
+                        ""$lastUpdatedBy"": ""creator-user"",
+                        ""temperature"": {
+                            ""lastUpdateTime"": ""2024-06-17T10:00:00Z"",
+                            ""lastUpdatedBy"": ""creator-user""
+                        }
+                    },
+                    ""temperature"": 20.0
+                }"
+                )!
+                .AsObject(),
+            NewValue = JsonNode
+                .Parse(
+                    @"{
+                    ""$dtId"": ""twin1"",
+                    ""$metadata"": {
+                        ""$model"": ""model1"",
+                        ""$lastUpdateTime"": ""2024-06-17T11:00:00Z"",
+                        ""$lastUpdatedBy"": ""deleting-user"",
+                        ""temperature"": {
+                            ""lastUpdateTime"": ""2024-06-17T10:00:00Z"",
+                            ""lastUpdatedBy"": ""creator-user""
+                        }
+                    }
+                }"
+                )!
+                .AsObject(),
+            Timestamp = DateTime.UtcNow,
+        };
+        var source = new Uri("http://example.com");
+
+        // Act
+        var result = CloudEventFactory.CreateDataHistoryEvents(
+            eventData,
+            source,
+            [],
+            trackLastUpdatedBy: true
+        );
+
+        // Assert - the delete event carries the deleter, never the stale per-property writer
+        Assert.Single(result);
+        var data = result[0].Data as JsonObject;
+        Assert.NotNull(data);
+        Assert.Equal("temperature", data["key"]?.ToString());
+        Assert.Equal("Delete", data["action"]?.ToString());
+        Assert.Null(data["value"]);
+        Assert.Equal("deleting-user", data["updatedBy"]?.ToString());
+    }
+
+    [Fact]
+    public void CreateDataHistoryEvents_TwinUpdate_PropertyDelete_NoPerPropertyMetadata_TrackLastUpdatedBy_UsesTwinLevelUpdatedBy()
+    {
+        // Arrange - property created before LastUpdatedBy tracking was enabled, so it has no
+        // $metadata entry of its own at all; only the twin-level value identifies the deleter.
+        var eventData = new EventData(Guid.NewGuid().ToString(), "digitaltwins", "Twin")
+        {
+            EventType = EventType.TwinUpdate,
+            OldValue = JsonNode
+                .Parse(
+                    @"{
+                    ""$dtId"": ""twin1"",
+                    ""$metadata"": {
+                        ""$model"": ""model1"",
+                        ""$lastUpdateTime"": ""2024-06-17T10:00:00Z""
+                    },
+                    ""temperature"": 20.0
+                }"
+                )!
+                .AsObject(),
+            NewValue = JsonNode
+                .Parse(
+                    @"{
+                    ""$dtId"": ""twin1"",
+                    ""$metadata"": {
+                        ""$model"": ""model1"",
+                        ""$lastUpdateTime"": ""2024-06-17T11:00:00Z"",
+                        ""$lastUpdatedBy"": ""deleting-user""
+                    }
+                }"
+                )!
+                .AsObject(),
+            Timestamp = DateTime.UtcNow,
+        };
+        var source = new Uri("http://example.com");
+
+        // Act
+        var result = CloudEventFactory.CreateDataHistoryEvents(
+            eventData,
+            source,
+            [],
+            trackLastUpdatedBy: true
+        );
+
+        // Assert
+        Assert.Single(result);
+        var data = result[0].Data as JsonObject;
+        Assert.NotNull(data);
+        Assert.Equal("Delete", data["action"]?.ToString());
+        Assert.Equal("deleting-user", data["updatedBy"]?.ToString());
+    }
+
+    [Fact]
+    public void CreateDataHistoryEvents_TwinUpdate_PropertyDelete_TrackLastUpdatedByFalse_OmitsUpdatedBy()
+    {
+        // Arrange
+        var eventData = new EventData(Guid.NewGuid().ToString(), "digitaltwins", "Twin")
+        {
+            EventType = EventType.TwinUpdate,
+            OldValue = JsonNode
+                .Parse(
+                    @"{
+                    ""$dtId"": ""twin1"",
+                    ""$metadata"": {
+                        ""$model"": ""model1"",
+                        ""$lastUpdatedBy"": ""creator-user""
+                    },
+                    ""temperature"": 20.0
+                }"
+                )!
+                .AsObject(),
+            NewValue = JsonNode
+                .Parse(
+                    @"{
+                    ""$dtId"": ""twin1"",
+                    ""$metadata"": {
+                        ""$model"": ""model1"",
+                        ""$lastUpdatedBy"": ""deleting-user""
+                    }
+                }"
+                )!
+                .AsObject(),
+            Timestamp = DateTime.UtcNow,
+        };
+        var source = new Uri("http://example.com");
+
+        // Act - default trackLastUpdatedBy=false
+        var result = CloudEventFactory.CreateDataHistoryEvents(eventData, source, []);
+
+        // Assert
+        Assert.Single(result);
+        var data = result[0].Data as JsonObject;
+        Assert.NotNull(data);
+        Assert.Equal("Delete", data["action"]?.ToString());
+        Assert.False(data.ContainsKey("updatedBy"), "updatedBy should be absent when trackLastUpdatedBy is false");
+    }
+
+    [Fact]
+    public void CreateDataHistoryEvents_RelationshipUpdate_PropertyDelete_TrackLastUpdatedBy_UsesRelationshipLevelUpdatedBy()
+    {
+        // Arrange - same shape for a relationship property delete
+        var eventData = new EventData(Guid.NewGuid().ToString(), "digitaltwins", "Relationship")
+        {
+            EventType = EventType.RelationshipUpdate,
+            OldValue = JsonNode
+                .Parse(
+                    @"{
+                    ""$relationshipId"": ""rel1"",
+                    ""$relationshipName"": ""contains"",
+                    ""$sourceId"": ""room1"",
+                    ""$targetId"": ""sensor1"",
+                    ""$metadata"": {
+                        ""$lastUpdateTime"": ""2024-06-17T10:00:00Z"",
+                        ""$lastUpdatedBy"": ""creator-user"",
+                        ""weight"": {
+                            ""lastUpdateTime"": ""2024-06-17T10:00:00Z"",
+                            ""lastUpdatedBy"": ""creator-user""
+                        }
+                    },
+                    ""weight"": 3
+                }"
+                )!
+                .AsObject(),
+            NewValue = JsonNode
+                .Parse(
+                    @"{
+                    ""$relationshipId"": ""rel1"",
+                    ""$relationshipName"": ""contains"",
+                    ""$sourceId"": ""room1"",
+                    ""$targetId"": ""sensor1"",
+                    ""$metadata"": {
+                        ""$lastUpdateTime"": ""2024-06-17T11:00:00Z"",
+                        ""$lastUpdatedBy"": ""rel-deleting-user"",
+                        ""weight"": {
+                            ""lastUpdateTime"": ""2024-06-17T10:00:00Z"",
+                            ""lastUpdatedBy"": ""creator-user""
+                        }
+                    }
+                }"
+                )!
+                .AsObject(),
+            Timestamp = DateTime.UtcNow,
+        };
+        var source = new Uri("http://example.com");
+
+        // Act
+        var result = CloudEventFactory.CreateDataHistoryEvents(
+            eventData,
+            source,
+            [],
+            trackLastUpdatedBy: true
+        );
+
+        // Assert
+        Assert.Single(result);
+        var data = result[0].Data as JsonObject;
+        Assert.NotNull(data);
+        Assert.Equal("weight", data["key"]?.ToString());
+        Assert.Equal("Delete", data["action"]?.ToString());
+        Assert.Equal("rel-deleting-user", data["updatedBy"]?.ToString());
+    }
 }
