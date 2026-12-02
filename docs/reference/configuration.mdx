@@ -250,6 +250,12 @@ Falls back through this chain: `GetConnectionString("agedb")` → `ConnectionStr
 |-----|---------|-------------|
 | `Parameters:TrackLastUpdatedBy` | `false` | When `true`, includes `updatedBy` fields in DataHistory CloudEvents from the `$metadata.$lastUpdatedBy` value |
 
+### EmitPropertyEventsOnDelete
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `Parameters:EmitPropertyEventsOnDelete` | `false` | When `true`, a twin or relationship delete also emits one property `Delete` CloudEvent per property of the deleted entity, in addition to the lifecycle `Delete`. Off by default (Azure Digital Twins parity). See [Data History → Kusto](/docs/graph/how-to-guides/data-history-kusto) / [PostgreSQL](/docs/graph/how-to-guides/data-history-postgres). |
+
 ### Event Sinks
 
 Event sinks are configured under the `EventSinks` section. Each sink type supports multiple instances (configured as arrays).

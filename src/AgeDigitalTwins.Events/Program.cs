@@ -64,7 +64,14 @@ builder.Services.AddSingleton(sp =>
         eventQueue,
         logger,
         sourceUri,
-        trackLastUpdatedBy: builder.Configuration.GetValue("Parameters:TrackLastUpdatedBy", false)
+        trackLastUpdatedBy: builder.Configuration.GetValue("Parameters:TrackLastUpdatedBy", false),
+        // Opt-in (default false, matching ADT which emits no property deletes on entity
+        // deletion): emit one property Delete row per property of a deleted twin/relationship
+        // so Data History reconstruction terminates the property series. GH #129.
+        emitPropertyEventsOnDelete: builder.Configuration.GetValue(
+            "Parameters:EmitPropertyEventsOnDelete",
+            false
+        )
     );
 });
 

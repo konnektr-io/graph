@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using AgeDigitalTwins.Jobs;
 using AgeDigitalTwins.Test;
+using CloudNative.CloudEvents;
 using Npgsql.Age;
 using Xunit.Abstractions;
 using SdkBasicDigitalTwin = Azure.DigitalTwins.Core.BasicDigitalTwin;
@@ -1995,6 +1996,380 @@ public class EventsIntegrationTests : IClassFixture<EventsFixture>
                     + $"event {i - 1} ({series[i - 1].Action} @{ series[i - 1].Timestamp:O})"
             );
         }
+    }
+
+    #endregion
+
+    #region GH #129 — opt-in property Delete events on twin/relationship deletion
+
+    private const string PropertyEventType = "Konnektr.Graph.Property.Event";
+
+    private const string DtdlIssue129Room = """
+        {
+          "@context": "dtmi:dtdl:context;3",
+          "@id": "dtmi:com:example:issue129:Room;1",
+          "@type": "Interface",
+          "contents": [
+            { "@type": "Property", "name": "name", "schema": "string" },
+            {
+              "@type": "Relationship",
+              "name": "has",
+              "properties": [ { "@type": "Property", "name": "weight", "schema": "double" } ]
+            }
+          ]
+        }
+        """;
+
+    private const string DtdlIssue129Sensor = """
+        {
+          "@context": "dtmi:dtdl:context;3",
+          "@id": "dtmi:com:example:issue129:Sensor;1",
+          "@type": "Interface",
+          "contents": [ { "@type": "Property", "name": "name", "schema": "string" } ]
+        }
+        """;
+
+    private static JsonObject? PropertyRow(CloudEvent cloudEvent) => cloudEvent.Data as JsonObject;
+
+    private List<(CloudEvent Event, JsonObject Data)> ReadPropertyRows(
+        Func<JsonObject, bool> predicate
+    ) =>
+        TestSink
+            .GetCapturedEvents()
+            .Where(e => e.Type == PropertyEventType && PropertyRow(e) is not null)
+            .Select(e => (Event: e, Data: PropertyRow(e)!))
+            .Where(x => predicate(x.Data))
+            .ToList();
+
+    private async Task<List<(CloudEvent Event, JsonObject Data)>> WaitForPropertyRowsAsync(
+        Func<JsonObject, bool> predicate,
+        int expected,
+        TimeSpan timeout
+    )
+    {
+        var endTime = DateTime.UtcNow.Add(timeout);
+        List<(CloudEvent Event, JsonObject Data)> rows;
+        do
+        {
+            rows = ReadPropertyRows(predicate);
+            if (rows.Count >= expected)
+            {
+                return rows;
+            }
+            await Task.Delay(100);
+        } while (DateTime.UtcNow < endTime);
+
+        return rows;
+    }
+
+    private async Task<(CloudEvent Event, JsonObject Data)> WaitForLifecycleRowAsync(
+        string subject,
+        string eventType,
+        string action,
+        TimeSpan timeout
+    )
+    {
+        var endTime = DateTime.UtcNow.Add(timeout);
+        while (DateTime.UtcNow < endTime)
+        {
+            var matches = TestSink
+                .GetCapturedEvents()
+                .Where(e => e.Subject == subject && e.Type == eventType)
+                .Select(e => (Event: e, Data: PropertyRow(e)))
+                .Where(x => x.Data?["action"]?.ToString() == action)
+                .ToList();
+            if (matches.Count > 0)
+            {
+                return (matches[0].Event, matches[0].Data!);
+            }
+            await Task.Delay(100);
+        }
+
+        throw new TimeoutException(
+            $"No {eventType} '{action}' row for '{subject}' arrived within {timeout.TotalSeconds}s"
+        );
+    }
+
+    private static DateTime RowTimestamp(JsonObject data) =>
+        data["timeStamp"]!.GetValue<DateTime>();
+
+    /// <summary>
+    /// GH #129 acceptance criterion: with the opt-in flag on, a twin delete emits one property
+    /// <c>Delete</c> row per property in addition to the lifecycle <c>Delete</c>, and every row
+    /// carries the delete transaction's TimeStamp.
+    /// </summary>
+    [Fact]
+    public async Task TwinDelete_EmitsOnePropertyDeletePerProperty_SharingTheDeleteTimestamp()
+    {
+        await _fixture.WaitForReplicationHealthy();
+
+        try
+        {
+            await Client.CreateModelsAsync([SampleData.DtdlCrater]);
+        }
+        catch (Exceptions.ModelAlreadyExistsException) { }
+
+        var twinId = $"crater_{Guid.NewGuid():N}";
+        var twin = JsonSerializer.Deserialize<SdkBasicDigitalTwin>(SampleData.TwinCrater)!;
+        twin.Id = twinId;
+        twin.Contents["diameter"] = 100.0;
+        twin.Contents["depth"] = 25.0;
+
+        await Client.CreateOrReplaceDigitalTwinAsync(twin.Id, twin);
+        await OrderingDrainThroughInitialCreateAsync(twinId, TwinLifecycleType);
+
+        await Client.DeleteDigitalTwinAsync(twin.Id);
+
+        var (_, lifecycleData) = await WaitForLifecycleRowAsync(
+            twinId,
+            TwinLifecycleType,
+            "Delete",
+            TimeSpan.FromSeconds(30)
+        );
+        var rows = await WaitForPropertyRowsAsync(
+            data => data["id"]?.ToString() == twinId && data["action"]?.ToString() == "Delete",
+            expected: 2,
+            TimeSpan.FromSeconds(30)
+        );
+
+        foreach (var row in rows)
+        {
+            _output.WriteLine($"Property delete row: {row.Data.ToJsonString()}");
+        }
+
+        Assert.Equal(
+            new[] { "depth", "diameter" },
+            rows.Select(r => r.Data["key"]!.ToString()!).OrderBy(k => k)
+        );
+
+        var deleteTimestamp = RowTimestamp(lifecycleData);
+        foreach (var (_, data) in rows)
+        {
+            Assert.Equal("Delete", data["action"]?.ToString());
+            Assert.Equal("dtmi:com:contoso:Crater;1", data["modelId"]?.ToString());
+            Assert.True(
+                RowTimestamp(data) == deleteTimestamp,
+                $"Property row for '{data["key"]}' carries {RowTimestamp(data):O}, "
+                    + $"the delete transaction carried {deleteTimestamp:O}"
+            );
+        }
+
+        var diameter = rows.Single(r => r.Data["key"]!.ToString() == "diameter").Data;
+        Assert.Equal(100.0, Convert.ToDouble(diameter["value"]!.ToJsonString()));
+        Assert.Equal("Delete", diameter["action"]?.ToString());
+    }
+
+    /// <summary>
+    /// GH #129, the reported defect: a twin re-created with the same id must not inherit the
+    /// previous incarnation's property values. Resolving the latest row per (Id, Key) must yield
+    /// <c>Delete</c> for the property the re-created twin does not set, and the re-create's
+    /// <c>Create</c> for the one it does.
+    /// </summary>
+    [Fact]
+    public async Task TwinDeleteThenRecreateWithFewerProperties_LatestRowPerKeyTerminatesTheDroppedOne()
+    {
+        await _fixture.WaitForReplicationHealthy();
+
+        try
+        {
+            await Client.CreateModelsAsync([SampleData.DtdlCrater]);
+        }
+        catch (Exceptions.ModelAlreadyExistsException) { }
+
+        var twinId = $"crater_{Guid.NewGuid():N}";
+        var twin = JsonSerializer.Deserialize<SdkBasicDigitalTwin>(SampleData.TwinCrater)!;
+        twin.Id = twinId;
+        twin.Contents["diameter"] = 100.0;
+        twin.Contents["depth"] = 25.0;
+
+        await Client.CreateOrReplaceDigitalTwinAsync(twin.Id, twin);
+        await OrderingDrainThroughInitialCreateAsync(twinId, TwinLifecycleType);
+
+        await Client.DeleteDigitalTwinAsync(twin.Id);
+        await Task.Delay(5);
+
+        // Re-create the same id with only ONE of its two properties.
+        var recreated = JsonSerializer.Deserialize<SdkBasicDigitalTwin>(SampleData.TwinCrater)!;
+        recreated.Id = twinId;
+        recreated.Contents.Clear();
+        recreated.Contents["diameter"] = 100.0;
+        await Client.CreateOrReplaceDigitalTwinAsync(recreated.Id, recreated);
+
+        var recreateLifecycle = await WaitForLifecycleRowAsync(
+            twinId,
+            TwinLifecycleType,
+            "Create",
+            TimeSpan.FromSeconds(30)
+        );
+        var recreateTimestamp = RowTimestamp(recreateLifecycle.Data);
+
+        // Two rows for the delete (diameter, depth) plus the re-create's own Create row.
+        var rows = await WaitForPropertyRowsAsync(
+            data => data["id"]?.ToString() == twinId,
+            expected: 3,
+            TimeSpan.FromSeconds(30)
+        );
+        await Task.Delay(1000);
+        rows = ReadPropertyRows(data => data["id"]?.ToString() == twinId);
+
+        foreach (var row in rows)
+        {
+            _output.WriteLine(
+                $"  {row.Event.Time:O} {row.Data["action"]}:{row.Data["key"]} = {row.Data["value"]}"
+            );
+        }
+
+        // The documented LatestPropertyValues pattern: arg_max(TimeStamp, *) by Id, Key.
+        var latest = rows.GroupBy(r => r.Data["key"]!.ToString()!)
+            .ToDictionary(
+                g => g.Key,
+                g => g.OrderByDescending(r => RowTimestamp(r.Data)).First().Data
+            );
+
+        Assert.Equal(2, latest.Count);
+        Assert.Equal("Delete", latest["depth"]["action"]?.ToString());
+        Assert.Equal("Create", latest["diameter"]["action"]?.ToString());
+        Assert.True(
+            RowTimestamp(latest["diameter"]) > RowTimestamp(latest["depth"]),
+            "The re-create's Create row must be strictly newer than the delete's rows"
+        );
+        Assert.Equal(recreateTimestamp, RowTimestamp(latest["diameter"]));
+    }
+
+    /// <summary>
+    /// GH #129 acceptance criterion for relationships: the operating contract is
+    /// delete-the-relationships-first, so each relationship delete is its own event and its own
+    /// property <c>Delete</c> rows — nothing may rely on an implicit cascade from a twin delete.
+    /// The stream must read: edge lifecycle <c>Delete</c> + one property <c>Delete</c> per edge
+    /// property, then (after the twin is deleted) the twin's lifecycle <c>Delete</c> + one per
+    /// twin property, in that TimeStamp order, with nothing emitted twice.
+    /// </summary>
+    [Fact]
+    public async Task RelationshipThenTwinDelete_EmitsPropertyDeletesInOperationOrder()
+    {
+        await _fixture.WaitForReplicationHealthy();
+
+        foreach (var model in new[] { DtdlIssue129Room, DtdlIssue129Sensor })
+        {
+            try
+            {
+                await Client.CreateModelsAsync([model]);
+            }
+            catch (Exceptions.ModelAlreadyExistsException) { }
+        }
+
+        var sourceId = $"issue129room_{Guid.NewGuid():N}";
+        var targetId = $"issue129sensor_{Guid.NewGuid():N}";
+        var relationshipId = $"rel_{Guid.NewGuid():N}";
+        var relationshipSubject = $"{sourceId}/relationships/{relationshipId}";
+
+        await Client.CreateOrReplaceDigitalTwinAsync(
+            sourceId,
+            JsonSerializer.Deserialize<SdkBasicDigitalTwin>(
+                $$"""{"$dtId": "{{sourceId}}", "$metadata": {"$model": "dtmi:com:example:issue129:Room;1"}, "name": "Room"}"""
+            )!
+        );
+        await Client.CreateOrReplaceDigitalTwinAsync(
+            targetId,
+            JsonSerializer.Deserialize<SdkBasicDigitalTwin>(
+                $$"""{"$dtId": "{{targetId}}", "$metadata": {"$model": "dtmi:com:example:issue129:Sensor;1"}, "name": "Sensor"}"""
+            )!
+        );
+
+        await Client.CreateOrReplaceRelationshipAsync(
+            sourceId,
+            relationshipId,
+            new SdkBasicRelationship
+            {
+                Id = relationshipId,
+                SourceId = sourceId,
+                TargetId = targetId,
+                Name = "has",
+                Properties = { ["weight"] = 5.0 },
+            }
+        );
+
+        await OrderingDrainThroughInitialCreateAsync(sourceId, TwinLifecycleType);
+        TestSink.ClearEvents();
+
+        // Contract: the edges go first. AGE rejects a plain DELETE of a still-connected
+        // vertex, so this is the only supported order.
+        await Client.DeleteRelationshipAsync(sourceId, relationshipId);
+
+        var (_, relationshipDeleteData) = await WaitForLifecycleRowAsync(
+            relationshipSubject,
+            RelLifecycleType,
+            "Delete",
+            TimeSpan.FromSeconds(30)
+        );
+        var edgePropertyRows = await WaitForPropertyRowsAsync(
+            data =>
+                data["relationshipId"]?.ToString() == relationshipId
+                && data["action"]?.ToString() == "Delete",
+            expected: 1,
+            TimeSpan.FromSeconds(30)
+        );
+
+        var weight = Assert.Single(edgePropertyRows);
+        Assert.Equal("weight", weight.Data["key"]?.ToString());
+        Assert.Equal("Delete", weight.Data["action"]?.ToString());
+        Assert.Equal(5.0, Convert.ToDouble(weight.Data["value"]!.ToJsonString()));
+        Assert.Equal(sourceId, weight.Data["id"]?.ToString());
+        Assert.Equal(targetId, weight.Data["relationshipTarget"]?.ToString());
+        Assert.Equal(relationshipSubject, weight.Event.Subject);
+        _output.WriteLine($"Edge property delete row: {weight.Data.ToJsonString()}");
+
+        // The edge rows belong to the relationship's transaction, so they are a tight cluster
+        // around its lifecycle Delete — measured NOT bit-identical (the per-row ServerClock of a
+        // pgoutput message is not the transaction's commit stamp), which is why this asserts a
+        // window rather than equality.
+        Assert.True(
+            (RowTimestamp(weight.Data) - RowTimestamp(relationshipDeleteData)).Duration()
+                < TimeSpan.FromMilliseconds(50),
+            "The edge property Delete must sit in the relationship delete's transaction window"
+        );
+
+        // Only now may the twin go.
+        await Client.DeleteDigitalTwinAsync(sourceId);
+
+        var (_, twinDeleteData) = await WaitForLifecycleRowAsync(
+            sourceId,
+            TwinLifecycleType,
+            "Delete",
+            TimeSpan.FromSeconds(30)
+        );
+        var twinPropertyRows = await WaitForPropertyRowsAsync(
+            data =>
+                data["id"]?.ToString() == sourceId
+                && data["action"]?.ToString() == "Delete"
+                && string.IsNullOrEmpty(data["relationshipId"]?.ToString()),
+            expected: 1,
+            TimeSpan.FromSeconds(30)
+        );
+
+        var nameRow = Assert.Single(twinPropertyRows);
+        Assert.Equal("name", nameRow.Data["key"]?.ToString());
+        Assert.Equal("Room", nameRow.Data["value"]?.ToString());
+        Assert.Equal(sourceId, nameRow.Event.Subject);
+
+        // Operation order survives in TimeStamp order: edges before the twin.
+        Assert.True(
+            RowTimestamp(relationshipDeleteData) < RowTimestamp(twinDeleteData),
+            $"relationship delete {RowTimestamp(relationshipDeleteData):O} must precede the twin "
+                + $"delete {RowTimestamp(twinDeleteData):O}"
+        );
+        Assert.True(RowTimestamp(weight.Data) < RowTimestamp(nameRow.Data));
+
+        // Nothing is emitted twice: after settling, still one edge row and one twin-property row.
+        await Task.Delay(1000);
+        var settled = ReadPropertyRows(data =>
+            data["action"]?.ToString() == "Delete"
+            && (
+                data["relationshipId"]?.ToString() == relationshipId
+                || data["id"]?.ToString() == sourceId
+            )
+        );
+        Assert.Equal(2, settled.Count);
     }
 
     #endregion

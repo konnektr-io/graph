@@ -119,7 +119,17 @@ public class EventsFixture : IAsyncDisposable
         // Setup SharedEventConsumer
         var consumerLogger = _loggerFactory.CreateLogger<SharedEventConsumer>();
         var sourceUri = new Uri("http://localhost/test");
-        SharedEventConsumer = new SharedEventConsumer(testEventQueue, consumerLogger, sourceUri, trackLastUpdatedBy: true);
+        // GH #129: the integration suite runs with property Delete events switched on, so the
+        // end-to-end shape (replication row -> synthesized rows -> sink) is exercised. The
+        // default-off -- and therefore ADT-compatible -- behaviour is pinned by the unit tests
+        // in CloudEventFactoryTests, where the emitted stream must stay byte-identical.
+        SharedEventConsumer = new SharedEventConsumer(
+            testEventQueue,
+            consumerLogger,
+            sourceUri,
+            trackLastUpdatedBy: true,
+            emitPropertyEventsOnDelete: true
+        );
 
         _cancellationTokenSource = new CancellationTokenSource();
 

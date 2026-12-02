@@ -348,12 +348,30 @@ public static class CloudEventFactory
         EventData eventData,
         Uri source,
         Dictionary<SinkEventType, string>? typeMapping = null,
-        bool trackLastUpdatedBy = false
+        bool trackLastUpdatedBy = false,
+        bool emitPropertyEventsOnDelete = false
     )
     {
         var mapping = typeMapping ?? DefaultDataHistoryTypeMapping;
         return eventData.EventType switch
         {
+            // ADT emits only the lifecycle Delete, so the property Delete events are an
+            // opt-in extension: with the flag off the emitted stream stays byte-identical.
+            EventType.TwinDelete when emitPropertyEventsOnDelete =>
+            [
+                .. CreateTwinLifeCycleEvents(eventData, source, mapping, trackLastUpdatedBy),
+                .. CreatePropertyDeleteEvents(eventData, source, mapping, trackLastUpdatedBy),
+            ],
+            EventType.RelationshipDelete when emitPropertyEventsOnDelete =>
+            [
+                .. CreateRelationshipLifeCycleEvents(
+                    eventData,
+                    source,
+                    mapping,
+                    trackLastUpdatedBy
+                ),
+                .. CreatePropertyDeleteEvents(eventData, source, mapping, trackLastUpdatedBy),
+            ],
             EventType.TwinCreate or EventType.TwinDelete => CreateTwinLifeCycleEvents(
                 eventData,
                 source,
@@ -373,6 +391,124 @@ public static class CloudEventFactory
                 nameof(eventData)
             ),
         };
+    }
+
+    /// <summary>
+    /// True when a replication row carried a usable property image, i.e. the table has
+    /// <c>REPLICA IDENTITY FULL</c> and <c>OldValue</c> is the entity's last committed state.
+    /// </summary>
+    /// <remarks>
+    /// A row with no identity key means the replica image was not available (the publication
+    /// row carried only the identity columns); that is worth a warning. A complete image whose
+    /// only keys are system keys is a legitimate entity without properties and is not.
+    /// </remarks>
+    public static bool HasReplicaPropertyImage(JsonObject? value) =>
+        value is { Count: > 0 }
+        && (
+            value.ContainsKey(DigitalTwinsJsonPropertyNames.DigitalTwinId)
+            || value.ContainsKey(DigitalTwinsJsonPropertyNames.RelationshipId)
+        );
+
+    /// <summary>
+    /// Synthesizes one property <c>Delete</c> event per top-level property of a deleted twin or
+    /// relationship, so the property series terminates instead of stopping at the last
+    /// <c>Update</c> (see GH #129).
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The source is <see cref="EventData.OldValue"/> — the replication row's property image — which
+    /// carries the values the entity had immediately before the delete transaction. Every synthesized
+    /// row therefore shares the delete transaction's <see cref="EventData.Timestamp"/>, which is what
+    /// makes a later re-create of the same id win in a latest-per-<c>(Id, Key)</c> reconstruction.
+    /// </para>
+    /// <para>
+    /// System keys (<c>$dtId</c>, <c>$metadata</c>, <c>$etag</c>, <c>$relationshipId</c>, …) are not
+    /// properties and produce no event. An empty or missing image emits nothing — never a null-valued
+    /// <c>Delete</c> row, which would be indistinguishable from a real value change.
+    /// </para>
+    /// </remarks>
+    public static List<CloudEvent> CreatePropertyDeleteEvents(
+        EventData eventData,
+        Uri source,
+        Dictionary<SinkEventType, string> typeMapping,
+        bool trackLastUpdatedBy = false
+    )
+    {
+        ArgumentNullException.ThrowIfNull(eventData);
+        ArgumentNullException.ThrowIfNull(source);
+        ArgumentNullException.ThrowIfNull(typeMapping);
+        List<CloudEvent> cloudEvents = [];
+
+        JsonObject? oldValue = eventData.OldValue;
+        if (!HasReplicaPropertyImage(oldValue))
+        {
+            return cloudEvents;
+        }
+
+        string? id =
+            oldValue![DigitalTwinsJsonPropertyNames.DigitalTwinId]?.ToString()
+            ?? oldValue[DigitalTwinsJsonPropertyNames.RelationshipSourceId]?.ToString();
+        if (string.IsNullOrEmpty(id))
+        {
+            return cloudEvents;
+        }
+
+        string? modelId = oldValue[DigitalTwinsJsonPropertyNames.DigitalTwinMetadata]
+            ?[DigitalTwinsJsonPropertyNames.MetadataModel]?.ToString();
+        string? relationshipId = oldValue[DigitalTwinsJsonPropertyNames.RelationshipId]?.ToString();
+        string? relationshipTarget = oldValue[DigitalTwinsJsonPropertyNames.RelationshipTargetId]
+            ?.ToString();
+        // The twin/relationship-level entry names the caller that performed the deleting write.
+        // The per-property $metadata.<property>.lastUpdatedBy entry is not refreshed by a delete,
+        // so it would still name the previous writer (GH #127).
+        string? updatedBy = trackLastUpdatedBy ? GetTwinLevelLastUpdatedBy(oldValue) : null;
+
+        var type = typeMapping.TryGetValue(SinkEventType.PropertyEvent, out var t)
+            ? t
+            : DefaultDataHistoryTypeMapping[SinkEventType.PropertyEvent];
+
+        foreach (var (key, value) in oldValue)
+        {
+            if (key.StartsWith('$'))
+            {
+                continue;
+            }
+
+            JsonObject body =
+                new()
+                {
+                    ["timeStamp"] = eventData.Timestamp,
+                    ["serviceId"] = source.ToString(),
+                    ["id"] = id,
+                    ["modelId"] = modelId,
+                    ["key"] = key,
+                    ["value"] = value?.DeepClone(),
+                    ["relationshipId"] = relationshipId,
+                    ["relationshipTarget"] = relationshipTarget,
+                    ["action"] = "Delete",
+                };
+            if (updatedBy != null)
+            {
+                body["updatedBy"] = updatedBy;
+            }
+
+            cloudEvents.Add(
+                new CloudEvent
+                {
+                    Id = Guid.NewGuid().ToString(),
+                    Source = source,
+                    Data = body,
+                    Type = type,
+                    DataContentType = "application/json",
+                    Subject = string.IsNullOrEmpty(relationshipId)
+                        ? $"{id}"
+                        : $"{id}/relationships/{relationshipId}",
+                    Time = eventData.Timestamp,
+                }
+            );
+        }
+
+        return cloudEvents;
     }
 
     public static List<CloudEvent> CreateTwinLifeCycleEvents(

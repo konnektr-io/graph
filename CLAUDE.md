@@ -121,6 +121,18 @@ When `TrackLastUpdatedBy` is enabled in the Events service (`Parameters:TrackLas
 
 The `TrackLastUpdatedBy` flag must be set in **both** the API service (for writing `lastUpdatedBy` to twins) and the Events service (for reading it into events and Kusto column mappings).
 
+### Property Delete events on entity deletion (GH #129)
+
+By default a twin/relationship delete emits **only** the lifecycle `Delete` row — ADT parity, and pinned by `CloudEventFactoryTests` (a delete with properties must produce exactly one event). With `Parameters:EmitPropertyEventsOnDelete=true` (Events service, default `false`) `CloudEventFactory.CreatePropertyDeleteEvents` additionally emits one property `Delete` row per non-`$` top-level property of the deleted entity:
+
+- source is `EventData.OldValue`, the replication row's property image (hence `REPLICA IDENTITY FULL` on the twin and relationship tables); a missing image emits nothing and `SharedEventConsumer` logs a warning, never a null-valued `Delete` row;
+- every row carries the delete transaction's `TimeStamp` (`ServerClock`) and the removed value; `updatedBy` uses the twin/relationship-level `$metadata.$lastUpdatedBy` — the per-property entry names the previous writer (see above);
+- no sink, table or migration change: both sinks already map `action`/`Action`.
+
+The point is that the property series becomes self-terminating, so a latest-row-per-`(Id, Key)` reconstruction stops at the delete and a twin re-created with the same id cannot inherit the properties the new write omits. Note that rows of one transaction do **not** carry bit-identical `ServerClock` values (measured ~13 µs apart) — ordering is the invariant, not equality.
+
+Deleting a twin is the caller's contract: the relationships go first (`DeleteRelationshipAsync`), because AGE rejects a plain `DELETE` of a vertex that still has edges. Each relationship delete is therefore its own `RelationshipDelete` event and gets its own property `Delete` rows — nothing relies on an implicit cascade, and `DETACH DELETE` is deliberately not used.
+
 ### Configuration keys (ApiService)
 
 Key `Parameters:` prefixed values in configuration:
