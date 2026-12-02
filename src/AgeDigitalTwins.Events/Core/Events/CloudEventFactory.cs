@@ -645,29 +645,15 @@ public static class CloudEventFactory
 
         if (trackLastUpdatedBy)
         {
-            var lastUpdatedByValue = GetPatchMetadataValue(jsonPatch, metadataKeyPath, DigitalTwinsJsonPropertyNames.MetadataPropertyLastUpdatedBy);
+            var lastUpdatedByValue = GetPropertyEventUpdatedBy(
+                jsonPatch,
+                metadataKeyPath,
+                operationType,
+                eventData
+            );
             if (lastUpdatedByValue != null)
             {
                 body["updatedBy"] = lastUpdatedByValue;
-            }
-            else if (eventData.NewValue != null)
-            {
-                // Fallback: read lastUpdatedBy directly from NewValue's $metadata.
-                // The JSON Patch only contains a lastUpdatedBy operation when the value
-                // actually changed. If the same user updates the same property twice, the
-                // userId is identical, so it won't appear in the patch — but we still want
-                // to report it in the property event.
-                var propertyName = metadataKeyPath.TrimEnd('/').Split('/').Last();
-                if (
-                    eventData.NewValue.TryGetPropertyValue(DigitalTwinsJsonPropertyNames.DigitalTwinMetadata, out var metaNode)
-                    && metaNode is JsonObject metadata
-                    && metadata.TryGetPropertyValue(propertyName, out var propMetaNode)
-                    && propMetaNode is JsonObject propertyMetadata
-                    && propertyMetadata.TryGetPropertyValue(DigitalTwinsJsonPropertyNames.MetadataPropertyLastUpdatedBy, out var fallbackVal)
-                )
-                {
-                    body["updatedBy"] = fallbackVal?.DeepClone();
-                }
             }
         }
 
@@ -753,6 +739,78 @@ public static class CloudEventFactory
         }
 
         return originalPatch;
+    }
+
+    /// <summary>
+    /// Resolves the identity recorded in a property event's <c>updatedBy</c> field.
+    /// </summary>
+    /// <remarks>
+    /// Order of preference:
+    /// <list type="number">
+    /// <item>the value the JSON Patch actually changed (per-property entry or bundled
+    /// <c>$metadata/&lt;property&gt;</c> object) — this is the write that produced the event;</item>
+    /// <item>for a property <c>Remove</c>, the twin/relationship-level
+    /// <c>$metadata.$lastUpdatedBy</c> — a delete never refreshes
+    /// <c>$metadata.&lt;property&gt;</c>, so that entry is either missing or still names the
+    /// PREVIOUS writer and must not be used;</item>
+    /// <item>otherwise the per-property value already present in <c>NewValue</c> — a same-user
+    /// re-update leaves the value unchanged, so it never appears in the patch.</item>
+    /// </list>
+    /// </remarks>
+    private static string? GetPropertyEventUpdatedBy(
+        JsonPatch jsonPatch,
+        string metadataKeyPath,
+        OperationType operationType,
+        EventData eventData
+    )
+    {
+        var patchedValue = GetPatchMetadataValue(
+            jsonPatch,
+            metadataKeyPath,
+            DigitalTwinsJsonPropertyNames.MetadataPropertyLastUpdatedBy
+        );
+        if (patchedValue != null)
+        {
+            return patchedValue.ToString();
+        }
+
+        if (eventData.NewValue == null)
+        {
+            return null;
+        }
+
+        if (operationType == OperationType.Remove)
+        {
+            return GetTwinLevelLastUpdatedBy(eventData.NewValue);
+        }
+
+        var propertyName = metadataKeyPath.TrimEnd('/').Split('/').Last();
+        if (
+            eventData.NewValue.TryGetPropertyValue(DigitalTwinsJsonPropertyNames.DigitalTwinMetadata, out var metaNode)
+            && metaNode is JsonObject metadata
+            && metadata.TryGetPropertyValue(propertyName, out var propMetaNode)
+            && propMetaNode is JsonObject propertyMetadata
+            && propertyMetadata.TryGetPropertyValue(DigitalTwinsJsonPropertyNames.MetadataPropertyLastUpdatedBy, out var fallbackVal)
+        )
+        {
+            return fallbackVal?.ToString();
+        }
+
+        return null;
+    }
+
+    private static string? GetTwinLevelLastUpdatedBy(JsonObject value)
+    {
+        if (
+            value.TryGetPropertyValue(DigitalTwinsJsonPropertyNames.DigitalTwinMetadata, out var metaNode)
+            && metaNode is JsonObject metadata
+            && metadata.TryGetPropertyValue(DigitalTwinsJsonPropertyNames.MetadataLastUpdatedBy, out var lastUpdatedBy)
+        )
+        {
+            return lastUpdatedBy?.ToString();
+        }
+
+        return null;
     }
 
     private static JsonNode? GetPatchMetadataValue(JsonPatch jsonPatch, string basePath, string propertyName)

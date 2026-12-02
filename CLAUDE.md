@@ -115,7 +115,7 @@ When `TrackLastUpdatedBy` is enabled and a valid `userId` is provided on write o
 
 When `TrackLastUpdatedBy` is enabled in the Events service (`Parameters:TrackLastUpdatedBy=true`), DataHistory CloudEvents include `updatedBy` in the event body:
 
-- **Property events** (`AdtPropertyEvents`): `updatedBy` is the **per-property** `lastUpdatedBy` value from the twin's metadata at `$metadata.<property>.lastUpdatedBy`. Mapped to the `UpdatedBy` column in the Kusto table.
+- **Property events** (`AdtPropertyEvents`): `updatedBy` is the **per-property** `lastUpdatedBy` value from the twin's metadata at `$metadata.<property>.lastUpdatedBy`. Mapped to the `UpdatedBy` column in the Kusto table. For a property **delete** (`remove` patch operation) the per-property entry is not trusted — the client now drops `$metadata.<property>` in the same write, and twins written before that change may still carry a stale orphan naming the previous writer — so the delete event carries the twin/relationship-level `$metadata.$lastUpdatedBy` written by that same update, i.e. the identity of the caller that performed the delete.
 - **Twin lifecycle events** (`AdtTwinLifeCycleEvents`): `updatedBy` is the **twin-level** `$lastUpdatedBy` value from `$metadata.$lastUpdatedBy`. Mapped to the `UpdatedBy` column in the Kusto table (requires the column to exist in the table schema).
 - **Relationship lifecycle events** (`AdtRelationshipLifeCycleEvents`): `updatedBy` is included when the event data contains it.
 

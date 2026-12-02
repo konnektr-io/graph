@@ -776,6 +776,44 @@ RETURN t";
         {
             throw new ValidationFailedException(string.Join(" AND ", violations));
         }
+
+        // Drop the metadata of properties this patch removed. The loop above only
+        // walks properties still present in patchedTwin, so a `remove` of
+        // /<property> used to leave $metadata.<property> behind — an orphan entry
+        // for a property the twin no longer has, still naming whoever wrote it
+        // last. $metadata must keep describing exactly the stored properties.
+        foreach (var operation in patch.Operations)
+        {
+            string path = operation.Path.ToString();
+            if (
+                operation.Op != OperationType.Remove
+                || string.IsNullOrEmpty(path)
+                || path[0] != '/'
+            )
+            {
+                continue;
+            }
+
+            string pointer = path[1..];
+            // A nested removal (e.g. /component/property) leaves the top-level
+            // entry, and therefore its metadata, valid.
+            if (pointer.Contains('/'))
+            {
+                continue;
+            }
+
+            // RFC 6901: ~1 decodes to '/', ~0 to '~' (in that order).
+            string property = pointer.Replace("~1", "/").Replace("~0", "~");
+            if (property.StartsWith('$') || patchedTwin.ContainsKey(property))
+            {
+                // Reserved entries are never property metadata; a property that was
+                // re-added later in the same patch still exists.
+                continue;
+            }
+
+            metadataObject.Remove(property);
+        }
+
         // Set global last update time
         metadataObject[DigitalTwinsJsonPropertyNames.MetadataLastUpdateTime] = now.ToString("o");
         // Set new etag
