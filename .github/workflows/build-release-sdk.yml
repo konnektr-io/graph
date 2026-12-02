@@ -4,6 +4,12 @@ on:
   release:
     types: [published]
 
+# NuGet trusted publishing: the push authenticates with a short-lived key minted
+# from a GitHub OIDC token, so no long-lived NUGET_API_KEY lives in the repo.
+permissions:
+  contents: read
+  id-token: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -32,7 +38,18 @@ jobs:
         run: dotnet pack -c Release --no-build --output .
         working-directory: ./src/AgeDigitalTwins
 
+      # The minted key is valid for one hour and is single-use, so this step has to
+      # sit immediately before the push. `user` is the nuget.org profile of the
+      # trust-policy CREATOR, not the owning org (passing the org fails with
+      # "No matching trust policy owned by user '<org>' was found").
+      - name: NuGet login (OIDC trusted publishing)
+        if: github.event_name == 'release'
+        id: login
+        uses: NuGet/login@v1
+        with:
+          user: ${{ vars.NUGET_USER }}
+
       - name: Push to NuGet
         if: github.event_name == 'release'
-        run: dotnet nuget push "*.nupkg" --api-key ${{secrets.NUGET_API_KEY}} --source https://api.nuget.org/v3/index.json
+        run: dotnet nuget push "*.nupkg" --api-key ${{steps.login.outputs.NUGET_API_KEY}} --source https://api.nuget.org/v3/index.json
         working-directory: ./src/AgeDigitalTwins
