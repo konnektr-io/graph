@@ -649,6 +649,133 @@ $$) AS (result agtype);";
     }
 
     [Fact]
+    public async Task UpdateDigitalTwinAsync_RemoveProperty_DropsPerPropertyMetadata_AndUpdatesTwinLevelMetadata()
+    {
+        var trackedClient = new AgeDigitalTwinsClient(
+            Client.GetDataSource(),
+            new AgeDigitalTwinsClientOptions
+            {
+                GraphName = Client.GetGraphName(),
+                ModelCacheExpiration = TimeSpan.Zero,
+                TrackLastUpdatedBy = true,
+            }
+        );
+
+        string[] models = [SampleData.DtdlCrater];
+        await Client.CreateModelsAsync(models);
+
+        var digitalTwin = JsonNode.Parse(SampleData.TwinCrater)!.AsObject();
+        string twinId = digitalTwin["$dtId"]!.GetValue<string>();
+        await trackedClient.CreateOrReplaceDigitalTwinAsync<JsonObject>(
+            twinId,
+            digitalTwin,
+            userId: "creator-user"
+        );
+
+        // A second property, so the test can prove unrelated metadata survives the delete.
+        JsonPatch addDepth = JsonSerializer.Deserialize<JsonPatch>(
+            @"[{""op"": ""add"", ""path"": ""/depth"", ""value"": 7}]"
+        )!;
+        await trackedClient.UpdateDigitalTwinAsync(twinId, addDepth, userId: "creator-user");
+
+        var before = await trackedClient.GetDigitalTwinAsync<JsonObject>(twinId);
+        var beforeMetadata = before!["$metadata"]!.AsObject();
+        Assert.True(beforeMetadata.ContainsKey("diameter"));
+        Assert.Equal(
+            "creator-user",
+            beforeMetadata["diameter"]!.AsObject()["lastUpdatedBy"]!.GetValue<string>()
+        );
+        DateTimeOffset beforeLastUpdateTime = DateTimeOffset.Parse(
+            beforeMetadata["$lastUpdateTime"]!.GetValue<string>()
+        );
+
+        // Act - delete /diameter as a different user
+        JsonPatch removeDiameter = JsonSerializer.Deserialize<JsonPatch>(
+            @"[{""op"": ""remove"", ""path"": ""/diameter""}]"
+        )!;
+        await trackedClient.UpdateDigitalTwinAsync(
+            twinId,
+            removeDiameter,
+            userId: "deleting-user"
+        );
+
+        // Assert
+        var after = await trackedClient.GetDigitalTwinAsync<JsonObject>(twinId);
+        Assert.NotNull(after);
+        Assert.False(after!.ContainsKey("diameter"), "the removed property should be gone");
+
+        var afterMetadata = after["$metadata"]!.AsObject();
+        Assert.False(
+            afterMetadata.ContainsKey("diameter"),
+            "the orphaned $metadata.diameter entry must be dropped with the property"
+        );
+        Assert.Equal(
+            "deleting-user",
+            afterMetadata["$lastUpdatedBy"]!.GetValue<string>()
+        );
+        Assert.True(
+            DateTimeOffset.Parse(afterMetadata["$lastUpdateTime"]!.GetValue<string>())
+                >= beforeLastUpdateTime
+        );
+
+        // Unrelated property metadata is untouched
+        Assert.True(afterMetadata.ContainsKey("depth"));
+        Assert.Equal(
+            "creator-user",
+            afterMetadata["depth"]!.AsObject()["lastUpdatedBy"]!.GetValue<string>()
+        );
+    }
+
+    [Fact]
+    public async Task UpdateDigitalTwinAsync_RemoveThenReAddProperty_KeepsMetadata()
+    {
+        var trackedClient = new AgeDigitalTwinsClient(
+            Client.GetDataSource(),
+            new AgeDigitalTwinsClientOptions
+            {
+                GraphName = Client.GetGraphName(),
+                ModelCacheExpiration = TimeSpan.Zero,
+                TrackLastUpdatedBy = true,
+            }
+        );
+
+        string[] models = [SampleData.DtdlCrater];
+        await Client.CreateModelsAsync(models);
+
+        var digitalTwin = JsonNode.Parse(SampleData.TwinCrater)!.AsObject();
+        string twinId = digitalTwin["$dtId"]!.GetValue<string>();
+        await trackedClient.CreateOrReplaceDigitalTwinAsync<JsonObject>(
+            twinId,
+            digitalTwin,
+            userId: "creator-user"
+        );
+
+        // Act - the same patch document removes and re-adds the property
+        JsonPatch removeThenAdd = JsonSerializer.Deserialize<JsonPatch>(
+            @"[{""op"": ""remove"", ""path"": ""/diameter""}, {""op"": ""add"", ""path"": ""/diameter"", ""value"": 42}]"
+        )!;
+        await trackedClient.UpdateDigitalTwinAsync(
+            twinId,
+            removeThenAdd,
+            userId: "rewriting-user"
+        );
+
+        // Assert - the property still exists, so its metadata must too
+        var after = await trackedClient.GetDigitalTwinAsync<JsonObject>(twinId);
+        Assert.NotNull(after);
+        Assert.True(after!.ContainsKey("diameter"));
+        var afterMetadata = after["$metadata"]!.AsObject();
+        Assert.True(
+            afterMetadata.ContainsKey("diameter"),
+            "$metadata.diameter must not be dropped when the property is re-added by the same patch"
+        );
+        Assert.Equal(
+            "rewriting-user",
+            afterMetadata["diameter"]!.AsObject()["lastUpdatedBy"]!.GetValue<string>()
+        );
+    }
+
+    [Fact]
     public async Task Benchmark_UpdateDigitalTwinAsync()
     {
         // Load required models
