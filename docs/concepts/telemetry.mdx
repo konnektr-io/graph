@@ -3,7 +3,7 @@ title: Telemetry
 icon: Radio
 ---
 
-AgeDigitalTwins supports real-time telemetry publishing that enables you to send time-series data and measurements from your digital twins to external systems. This functionality is designed to be compatible with Azure Digital Twins telemetry patterns while leveraging PostgreSQL's efficient NOTIFY/LISTEN mechanism.
+Konnektr Graph supports real-time telemetry publishing that enables you to send time-series data and measurements from your digital twins to external systems. This functionality is designed to be compatible with Azure Digital Twins telemetry patterns while leveraging PostgreSQL's efficient NOTIFY/LISTEN mechanism.
 
 ## Overview
 
@@ -17,7 +17,7 @@ Telemetry in AgeDigitalTwins provides:
 
 ## How Telemetry Works
 
-Telemetry in AgeDigitalTwins uses a different mechanism than lifecycle events:
+Telemetry in Konnektr Graph uses a different mechanism than lifecycle events:
 
 1. **Lifecycle Events** (twin/relationship creation, updates, deletes) are captured through PostgreSQL logical replication
 2. **Telemetry Events** are published directly through PostgreSQL NOTIFY/LISTEN for immediate delivery

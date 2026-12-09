@@ -3,7 +3,7 @@ title: Querying the Graph
 icon: Search
 ---
 
-AgeDigitalTwins supports two query languages:
+Konnektr Graph supports two query languages:
 
 1. **Azure Digital Twins Query Language**: Refer to the [official documentation](https://learn.microsoft.com/en-us/azure/digital-twins/concepts-query-language).
 2. **Cypher**: Built on Apache AGE, Cypher queries provide powerful graph querying capabilities.
@@ -28,11 +28,56 @@ The used query language is automatically detected based on the query syntax.
 
 ### Using `digitaltwins.is_of_model`
 
-- Find twins of a specific model:
+`is_of_model` tests whether a twin's model matches a given model id. It has two modes:
 
-  ```cypher
-  MATCH (t:Twin) WHERE digitaltwins.is_of_model(t, 'dtmi:com:adt:dtsample:room;1') RETURN t;
-  ```
+- **Non-exact (default)** — `digitaltwins.is_of_model(twin, '<model-id>')` returns `true`
+  when the twin's model is the requested model **or any model that extends (inherits
+  from) it**. Querying a base model therefore returns twins of the base model *and*
+  twins of every derived model. This mirrors Azure Digital Twins' default
+  `IS_OF_MODEL` behaviour.
+- **Exact** — `digitaltwins.is_of_model(twin, '<model-id>', true)` returns `true` only
+  when the twin's model is *exactly* the requested model id. Derived models are
+  excluded.
+
+The function also accepts an **array** of model ids. In that form it returns `true`
+when the twin's model is one of them (or, in non-exact mode, extends one of them):
+
+```cypher
+-- All twins whose model is (or derives from) Room or Office
+MATCH (t:Twin)
+WHERE digitaltwins.is_of_model(t, ['dtmi:com:example:Room;1', 'dtmi:com:example:Office;1'])
+RETURN t;
+```
+
+Examples:
+
+```cypher
+-- Room and everything derived from Room (non-exact, default)
+MATCH (t:Twin) WHERE digitaltwins.is_of_model(t, 'dtmi:com:example:Room;1') RETURN t;
+
+-- Only twins whose model is exactly Room (exact)
+MATCH (t:Twin) WHERE digitaltwins.is_of_model(t, 'dtmi:com:example:Room;1', true) RETURN t;
+```
+
+> **How inheritance is resolved.** Each `Model` vertex stores a precomputed
+> `descendants` array listing the model ids of every model that extends it (computed when
+> models are created or updated). `is_of_model` looks up that array for the requested
+> model. A model without a `descendants` property (for example one written by an older
+> version of the library) matches only itself. See the DTDL `extends` keyword.
+
+In the **ADT query language** the same function is `IS_OF_MODEL`, where the third
+argument is the keyword `exact` instead of a boolean:
+
+```sql
+-- Non-exact (default): Room and derived models
+SELECT * FROM DIGITALTWINS WHERE IS_OF_MODEL('dtmi:com:example:Room;1')
+
+-- Exact: only Room
+SELECT * FROM DIGITALTWINS WHERE IS_OF_MODEL('dtmi:com:example:Room;1', exact)
+
+-- With an explicit twin collection (JOIN / MATCH)
+SELECT t FROM DIGITALTWINS t WHERE IS_OF_MODEL(t, 'dtmi:com:example:Room;1', exact)
+```
 
 ## ADT Query Functions and Cypher Equivalents
 

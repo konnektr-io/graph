@@ -12,6 +12,7 @@ This page tracks the current implementation status and planned features for Konn
 
 - [x] Digital Twins CRUD operations
 - [x] Models CRUD operations
+- [x] Models replacement (CreateOrReplaceModel) — create or replace with component management
 - [x] Relationships CRUD operations
 - [x] Components management
 - [x] Telemetry publishing
@@ -30,9 +31,19 @@ This page tracks the current implementation status and planned features for Konn
   - [x] WHERE clauses
   - [x] MATCH patterns
   - [x] JOIN operations
-  - [x] IS_OF_MODEL filtering
+  - [x] IS_OF_MODEL filtering (exact and inherited, array form)
   - [x] String functions
   - [x] Type check functions
+  - [x] Parameterized queries (`$param`)
+  - [x] Pagination with continuation tokens
+- [x] Native Cypher queries (Apache AGE)
+- [x] `/entities/*` alias for `/digitaltwins/*`
+
+### Memory & Vector Search
+
+- [x] Scoped vector memory search for digital twins
+- [x] Ensure / get memory search capability endpoints
+- [x] Embedding-based similarity search
 
 ### Core Infrastructure
 
@@ -42,6 +53,7 @@ This page tracks the current implementation status and planned features for Konn
 - [x] Import Jobs (bulk operations)
 - [x] Delete Jobs (bulk operations)
 - [x] Diagnostics, Tracing and Prometheus metrics
+- [x] Property deletion events (opt-in, on twin / relationship deletion)
 
 ---
 
@@ -56,6 +68,7 @@ This page tracks the current implementation status and planned features for Konn
 - [x] Telemetry publishing
 - [x] Import Jobs
 - [x] Delete Jobs
+- [x] Memory search endpoints
 
 ### Security & Performance
 
@@ -90,6 +103,8 @@ This page tracks the current implementation status and planned features for Konn
 
 - [x] Logical replication connection with AgType parser
 - [x] Data History output (Azure Digital Twins format)
+- [x] Data History output (PostgreSQL / TimescaleDB)
+- [x] Data History output (Kusto / Azure Data Explorer / Fabric)
 - [x] Event Notification output
 - [x] Event Type Mappings
 - [x] CloudEvents format support
@@ -138,4 +153,4 @@ Major milestones and releases are documented in our [GitHub Releases](https://gi
 
 ---
 
-_Last updated: May 2026_
+_Last updated: December 2026_

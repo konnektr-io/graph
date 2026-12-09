@@ -3,7 +3,7 @@ title: Digital Twins Definition Language (DTDL)
 icon: FileCode
 ---
 
-The Digital Twins Definition Language (DTDL) is a language for describing models and their relationships in a digital twin environment. AgeDigitalTwins supports DTDL versions 2 through 4, ensuring compatibility with a wide range of use cases.
+The Digital Twins Definition Language (DTDL) is a language for describing models and their relationships in a digital twin environment. Konnektr Graph supports DTDL versions 2 through 4, ensuring compatibility with a wide range of use cases.
 
 DTDL models define the structure, properties, and relationships of digital twins. These models are essential for creating a consistent and interoperable digital twin ecosystem.
 
@@ -15,3 +15,20 @@ DTDL models define the structure, properties, and relationships of digital twins
 ## Generating DTDL Models from Ontologies
 
 DTDL models can be generated from existing linked data ontologies and then uploaded like any other model. Generation happens outside Konnektr Graph; the service consumes DTDL documents directly.
+
+
+## Model inheritance (`extends`)
+
+DTDL models can declare that they extend one or more base models through the `extends`
+keyword. Konnektr Graph resolves this inheritance at model upload time and stores, on
+each base `Model` vertex, a precomputed `descendants` array listing the ids of every
+model that (directly or transitively) extends it.
+
+This powers `IS_OF_MODEL` / `digitaltwins.is_of_model`:
+
+- By default (`exact = false`) a query for a base model returns twins of the base model
+  **and** twins of all derived models.
+- With `exact = true` only twins whose model is exactly the requested id are returned.
+
+See the [Querying](./querying) page for full `is_of_model` examples, including the
+array form.
