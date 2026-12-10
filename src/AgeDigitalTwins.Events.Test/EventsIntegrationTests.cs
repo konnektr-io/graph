@@ -966,10 +966,13 @@ public class EventsIntegrationTests : IClassFixture<EventsFixture>
         );
 
         // Wait a moment for initial events to be processed, then clear them.
-        // Poll until the earth/moon/mars Create events have actually been captured:
-        // a fixed sleep races the replication pipeline, and a Create that arrives
-        // AFTER the clear looks exactly like a spurious create-for-existing-twin
-        // in the assertions below (observed flake on main and in PR #134 CI).
+        // Poll until ALL initial events have actually been captured — the twin
+        // Creates AND the satellite relationship's Create/Lifecycle/property
+        // event. A fixed sleep races the replication pipeline, and any initial
+        // event arriving AFTER the clear looks exactly like a spurious
+        // create-for-existing-entity in the assertions below (twin Create and
+        // relationship Lifecycle alike; observed flakes on main and in PR #134 CI,
+        // runs 48576912059 / 48588212082).
         var drainDeadline = DateTime.UtcNow.AddSeconds(30);
         while (DateTime.UtcNow < drainDeadline)
         {
@@ -979,6 +982,10 @@ public class EventsIntegrationTests : IClassFixture<EventsFixture>
                     drained.Any(e =>
                         e.Subject == id && e.Type == "Konnektr.Graph.Twin.Create"
                     )
+                )
+                && drained.Any(e =>
+                    e.Subject == "earth/relationships/earth_moon_satellite"
+                    && e.Type == "Konnektr.Graph.Relationship.Lifecycle"
                 );
             if (haveAllCreates)
             {
