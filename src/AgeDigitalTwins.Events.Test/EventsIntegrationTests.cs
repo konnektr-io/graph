@@ -784,11 +784,17 @@ public class EventsIntegrationTests : IClassFixture<EventsFixture>
             $"Expected at least 8 property events, got {propertyEvents.Count}"
         ); // Each of 4 core twins has 2 properties minimum
 
-        // Verify specific property events for some twins
+        // Verify specific property events for some twins.
+        // Pin to THIS import: other test classes share this sink/database and create
+        // a `crater1` twin with diameter=100 (SampleData.TwinCrater, Crater;1);
+        // an unpinned FirstOrDefault can pick that stale event over this import's
+        // crater1 (Crater;2, diameter=150.0) — observed flake in PR #134 CI.
         var room1TempEvent = propertyEvents.FirstOrDefault(e =>
         {
             var data = e.Data as JsonObject;
-            return e.Subject == "room1" && data?["key"]?.ToString() == "temperature";
+            return e.Subject == "room1"
+                && data?["modelId"]?.ToString() == "dtmi:com:adt:dtsample:room;2"
+                && data?["key"]?.ToString() == "temperature";
         });
         if (room1TempEvent != null)
         {
@@ -797,11 +803,14 @@ public class EventsIntegrationTests : IClassFixture<EventsFixture>
             _output.WriteLine("✓ Room1 temperature property event verified");
         }
 
-        // Check for crater events if they were created successfully
+        // Check for crater events if they were created successfully.
+        // Pinned to this import's model (Crater;2) — see the room1 pin above.
         var crater1DiameterEvent = propertyEvents.FirstOrDefault(e =>
         {
             var data = e.Data as JsonObject;
-            return e.Subject == "crater1" && data?["key"]?.ToString() == "diameter";
+            return e.Subject == "crater1"
+                && data?["modelId"]?.ToString() == "dtmi:com:contoso:Crater;2"
+                && data?["key"]?.ToString() == "diameter";
         });
         if (crater1DiameterEvent != null)
         {
@@ -956,8 +965,27 @@ public class EventsIntegrationTests : IClassFixture<EventsFixture>
             satelliteRelationship
         );
 
-        // Wait a moment for initial events to be processed, then clear them
-        await Task.Delay(2000);
+        // Wait a moment for initial events to be processed, then clear them.
+        // Poll until the earth/moon/mars Create events have actually been captured:
+        // a fixed sleep races the replication pipeline, and a Create that arrives
+        // AFTER the clear looks exactly like a spurious create-for-existing-twin
+        // in the assertions below (observed flake on main and in PR #134 CI).
+        var drainDeadline = DateTime.UtcNow.AddSeconds(30);
+        while (DateTime.UtcNow < drainDeadline)
+        {
+            var drained = TestSink.GetCapturedEvents();
+            var haveAllCreates =
+                new[] { "earth", "moon", "mars" }.All(id =>
+                    drained.Any(e =>
+                        e.Subject == id && e.Type == "Konnektr.Graph.Twin.Create"
+                    )
+                );
+            if (haveAllCreates)
+            {
+                break;
+            }
+            await Task.Delay(100);
+        }
         TestSink.ClearEvents();
 
         // Step 3: Create an import job that will update existing entities and create new ones
