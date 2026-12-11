@@ -227,6 +227,17 @@ public static class StreamingImportJob
                 combinedToken
             );
 
+            // Reconcile consumed input lines against what was written before deciding the
+            // status: a run that consumed more lines than it wrote must not report success
+            // with errorCount 0 (#141).
+            await ReconcileInputLinesAsync(
+                result,
+                currentCheckpoint.DataLinesRead,
+                outputStream,
+                jobId,
+                cancellationToken
+            );
+
             // Determine final status
             DetermineFinalJobStatus(result);
 
@@ -493,6 +504,16 @@ public static class StreamingImportJob
                 },
             };
 
+            // Reconcile consumed input lines against what was written before deciding the
+            // status, so a run that ended early is not reported as complete (#141).
+            await ReconcileInputLinesAsync(
+                result,
+                currentCheckpoint.DataLinesRead,
+                outputStream,
+                jobId,
+                CancellationToken.None
+            );
+
             // Determine final status based on results - this will properly handle partial success
             DetermineFinalJobStatus(result);
 
@@ -599,10 +620,58 @@ public static class StreamingImportJob
         int checkpointInterval = options.CheckpointInterval;
         int itemsSinceLastCheckpoint = 0;
 
+        // The last input line whose fate is settled: it was either written, or its error was
+        // recorded. A checkpoint may never point past this line, because resume continues at
+        // LineNumber + 1 — every line between the settled line and the read position would be
+        // consumed without being written and without being counted as an error (issue #141).
+        int settledLineNumber = reader.LineNumber;
+
         // Open a single connection for the entire import job
         await using var connection = await client
             .GetDataSource()
             .OpenConnectionAsync(TargetSessionAttributes.ReadWrite, cancellationToken);
+
+        // Writes the pending batch before letting the checkpoint follow it, so a resumed run
+        // can never skip lines that were read but not committed.
+        async Task CommitTwinsBatchAsync()
+        {
+            if (twinsBatch.Count == 0)
+                return;
+
+            await ProcessTwinsBatchAsync(
+                client,
+                connection,
+                outputStream,
+                jobId,
+                twinsBatch,
+                result,
+                cancellationToken
+            );
+
+            checkpoint.DataLinesRead += twinsBatch.Count;
+            twinsBatch.Clear();
+            settledLineNumber = reader.LineNumber;
+        }
+
+        async Task CommitRelationshipsBatchAsync()
+        {
+            if (relationshipsBatch.Count == 0)
+                return;
+
+            await ProcessRelationshipsBatchAsync(
+                client,
+                connection,
+                outputStream,
+                jobId,
+                relationshipsBatch,
+                result,
+                cancellationToken
+            );
+
+            checkpoint.DataLinesRead += relationshipsBatch.Count;
+            relationshipsBatch.Clear();
+            settledLineNumber = reader.LineNumber;
+        }
 
         string? line;
         while ((line = await reader.ReadLineAsync(cancellationToken)) != null)
@@ -623,33 +692,8 @@ public static class StreamingImportJob
                 if (jsonNode?["Section"] != null)
                 {
                     // Process any pending batches before switching sections
-                    if (twinsBatch.Count > 0)
-                    {
-                        await ProcessTwinsBatchAsync(
-                            client,
-                            connection,
-                            outputStream,
-                            jobId,
-                            twinsBatch,
-                            result,
-                            cancellationToken
-                        );
-                        twinsBatch.Clear();
-                    }
-
-                    if (relationshipsBatch.Count > 0)
-                    {
-                        await ProcessRelationshipsBatchAsync(
-                            client,
-                            connection,
-                            outputStream,
-                            jobId,
-                            relationshipsBatch,
-                            result,
-                            cancellationToken
-                        );
-                        relationshipsBatch.Clear();
-                    }
+                    await CommitTwinsBatchAsync();
+                    await CommitRelationshipsBatchAsync();
 
                     // Process all models when leaving the Models section
                     if (currentSection == CurrentSection.Models && allModels.Count > 0)
@@ -675,9 +719,13 @@ public static class StreamingImportJob
                         _ => CurrentSection.None,
                     };
 
-                    // Update checkpoint with new section
+                    // The section marker is a settled line: everything before it was written
+                    // above, and nothing after it has been read yet.
+                    settledLineNumber = reader.LineNumber;
+
+                    // Update checkpoint with new section.
                     checkpoint.CurrentSection = currentSection;
-                    checkpoint.LineNumber = reader.LineNumber;
+                    checkpoint.LineNumber = settledLineNumber;
                     checkpoint.PendingModels.Clear();
 
                     // Save checkpoint at section boundaries
@@ -721,8 +769,11 @@ public static class StreamingImportJob
                 switch (currentSection)
                 {
                     case CurrentSection.Models:
-                        // Collect all models to process at once due to potential dependencies
+                        // Collect all models to process at once due to potential dependencies.
+                        // Collected models travel in the checkpoint (PendingModels), so the
+                        // checkpoint may follow them before they are written.
                         allModels.Add(line);
+                        settledLineNumber = reader.LineNumber;
                         break;
 
                     case CurrentSection.Twins:
@@ -732,16 +783,7 @@ public static class StreamingImportJob
                         // Process batch when it reaches batchSize
                         if (twinsBatch.Count >= batchSize)
                         {
-                            await ProcessTwinsBatchAsync(
-                                client,
-                                connection,
-                                outputStream,
-                                jobId,
-                                twinsBatch,
-                                result,
-                                cancellationToken
-                            );
-                            twinsBatch.Clear();
+                            await CommitTwinsBatchAsync();
                         }
                         break;
 
@@ -752,25 +794,18 @@ public static class StreamingImportJob
                         // Process batch when it reaches batchSize
                         if (relationshipsBatch.Count >= batchSize)
                         {
-                            await ProcessRelationshipsBatchAsync(
-                                client,
-                                connection,
-                                outputStream,
-                                jobId,
-                                relationshipsBatch,
-                                result,
-                                cancellationToken
-                            );
-                            relationshipsBatch.Clear();
+                            await CommitRelationshipsBatchAsync();
                         }
                         break;
                 }
 
-                // Update checkpoint periodically
+                // Update checkpoint periodically. The line number only follows committed
+                // batches, so a resumed run re-reads whatever is still pending instead of
+                // skipping it.
                 itemsSinceLastCheckpoint++;
                 if (itemsSinceLastCheckpoint >= checkpointInterval)
                 {
-                    checkpoint.LineNumber = reader.LineNumber;
+                    checkpoint.LineNumber = settledLineNumber;
                     checkpoint.UpdateProgress(result);
                     await client.JobService.SaveCheckpointAsync(checkpoint, cancellationToken);
                     itemsSinceLastCheckpoint = 0;
@@ -794,8 +829,9 @@ public static class StreamingImportJob
                     cancellationToken
                 );
 
-                // Save current progress before stopping
-                checkpoint.LineNumber = reader.LineNumber;
+                // Save current progress before stopping. Only committed lines may be followed
+                // by the checkpoint, so pending batch lines are re-read on resume.
+                checkpoint.LineNumber = settledLineNumber;
                 checkpoint.UpdateProgress(result);
 
                 // Don't try to save checkpoint to database since we have connectivity issues
@@ -838,31 +874,8 @@ public static class StreamingImportJob
         }
 
         // Process any remaining batches
-        if (twinsBatch.Count > 0)
-        {
-            await ProcessTwinsBatchAsync(
-                client,
-                connection,
-                outputStream,
-                jobId,
-                twinsBatch,
-                result,
-                cancellationToken
-            );
-        }
-
-        if (relationshipsBatch.Count > 0)
-        {
-            await ProcessRelationshipsBatchAsync(
-                client,
-                connection,
-                outputStream,
-                jobId,
-                relationshipsBatch,
-                result,
-                cancellationToken
-            );
-        }
+        await CommitTwinsBatchAsync();
+        await CommitRelationshipsBatchAsync();
 
         // Mark sections as completed
         switch (currentSection)
@@ -876,6 +889,7 @@ public static class StreamingImportJob
         }
 
         // Final checkpoint save
+        checkpoint.LineNumber = settledLineNumber;
         checkpoint.UpdateProgress(result);
         await client.JobService.SaveCheckpointAsync(checkpoint, cancellationToken);
     }
@@ -1119,10 +1133,79 @@ public static class StreamingImportJob
     }
 
     /// <summary>
+    /// Counts input lines that were consumed but neither written to the graph nor reported as
+    /// an error. A non-zero result means the run would otherwise report success while data
+    /// from the input is missing.
+    /// </summary>
+    /// <param name="result">The job result being evaluated.</param>
+    /// <param name="dataLinesRead">Twins and relationships input lines committed so far.</param>
+    /// <returns>The number of unaccounted input lines.</returns>
+    internal static int CountUnaccountedInputLines(JobRecord result, int dataLinesRead)
+    {
+        var accounted = result.TwinsCreated + result.RelationshipsCreated + result.ErrorCount;
+        return Math.Max(0, dataLinesRead - accounted);
+    }
+
+    /// <summary>
+    /// Records every input line that was consumed without being written or reported as an
+    /// error, so the final status cannot be Succeeded while the graph is missing that input.
+    /// </summary>
+    /// <param name="result">The job result being evaluated.</param>
+    /// <param name="dataLinesRead">Twins and relationships input lines committed so far.</param>
+    /// <param name="outputStream">The output stream for logging.</param>
+    /// <param name="jobId">The job identifier.</param>
+    /// <param name="cancellationToken">The cancellation token.</param>
+    internal static async Task ReconcileInputLinesAsync(
+        JobRecord result,
+        int dataLinesRead,
+        Stream outputStream,
+        string jobId,
+        CancellationToken cancellationToken
+    )
+    {
+        var unaccounted = CountUnaccountedInputLines(result, dataLinesRead);
+        if (unaccounted == 0)
+            return;
+
+        var errorsRecorded = result.ErrorCount;
+        result.ErrorCount += unaccounted;
+        result.Error ??= new JobError
+        {
+            Code = "InputLinesNotPersisted",
+            Message =
+                $"{unaccounted} consumed input line(s) were neither written to the graph nor reported as errors",
+            Details = new Dictionary<string, object>
+            {
+                { "dataLinesRead", dataLinesRead },
+                { "twinsCreated", result.TwinsCreated },
+                { "relationshipsCreated", result.RelationshipsCreated },
+                { "errorsRecorded", errorsRecorded },
+                { "unaccountedLines", unaccounted },
+            },
+        };
+
+        await LogAsync(
+            outputStream,
+            jobId,
+            "Warning",
+            new
+            {
+                warning = "Input lines were consumed without being written or reported as an error",
+                dataLinesRead,
+                twinsCreated = result.TwinsCreated,
+                relationshipsCreated = result.RelationshipsCreated,
+                errorsRecorded,
+                unaccountedLines = unaccounted,
+            },
+            cancellationToken
+        );
+    }
+
+    /// <summary>
     /// Determines the final job status based on the results.
     /// </summary>
     /// <param name="result">The job result to update.</param>
-    private static void DetermineFinalJobStatus(JobRecord result)
+    internal static void DetermineFinalJobStatus(JobRecord result)
     {
         if (result.ErrorCount == 0)
         {

@@ -50,6 +50,14 @@ public class ImportJobCheckpoint
     public int ErrorCount { get; set; }
 
     /// <summary>
+    /// Number of twins and relationships input lines that have been committed to the graph
+    /// (written, or recorded as an error) so far, cumulative across resumes.
+    /// Compared against the written counts at the end of a run so a job cannot report
+    /// success while input lines were consumed without being persisted.
+    /// </summary>
+    public int DataLinesRead { get; set; }
+
+    /// <summary>
     /// Models that have been collected but not yet processed.
     /// Used for resuming in the middle of model collection.
     /// </summary>
