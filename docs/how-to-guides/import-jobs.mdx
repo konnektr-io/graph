@@ -43,8 +43,9 @@ curl -X PUT http://localhost:8080/jobs/imports/import-2026-10-20 \
       }'
 ```
 
-The call returns `201` immediately; execution is in the background. The job id is yours — reuse
-it and you overwrite that job's record rather than creating a second one.
+The call returns `201` immediately; execution is in the background. The job id must be unique:
+reusing an existing id fails with `409 Conflict` — it does **not** overwrite the job. To rerun
+an import, use a new id (or `DELETE` the old record first).
 
 | Method | Route | Purpose |
 |---|---|---|
@@ -144,6 +145,17 @@ to drive that decision yourself — for example after fixing a bad input line, w
 `Failed`.
 
 For S3 and GCS, resuming appends to the existing output object rather than replacing it.
+On Azure the output blob must be an *append blob*; resuming appends to it, and two instances
+appending to the same output blob surface as Azure's own `412 Precondition Failed`
+(`ConditionNotMet`) — exactly one instance may resume a given job at a time.
+
+## Failure modes
+
+Jobs stop in distinct ways — connectivity loss keeps the job `Running` and resumable, a bad
+header fails it fatally, and a locked job rejects a second resume. The full table (status,
+resumability, recovery for each), plus the global exception → HTTP status map and every
+endpoint's error responses — including what `412` really means — lives in
+[Errors & failure modes](./errors-and-failure-modes).
 
 ## Permissions
 
@@ -162,3 +174,4 @@ your laptop but not inside the cluster is the most common cause of an immediatel
 - [Configuration reference](../reference/configuration) — `JobsEnabled`, `DefaultBatchSize`,
   `DefaultCheckpointInterval`
 - [Migration guide](./migration-guide) — exporting from Azure Digital Twins into this format
+- [Errors & failure modes](./errors-and-failure-modes) — HTTP statuses, the 412 precondition, and how each job failure recovers

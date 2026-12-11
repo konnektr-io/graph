@@ -1,0 +1,162 @@
+---
+title: Errors & Failure Modes
+icon: TriangleAlert
+description: Every HTTP status and exception the API can return, what precondition 412 really means, and how import-job resumption fails.
+---
+
+Konnektr Graph (Azure Digital Twins–compatible REST) reports failures as
+[RFC 7807 ProblemDetails](https://www.rfc-editor.org/rfc/rfc7807): `title`, `detail`,
+`type` (the .NET exception name, when the request reached the global handler) and `status`.
+This page is the map from *what you saw* to *what to do next*.
+
+## The short answer on 412
+
+`412 Precondition Failed` — surfaced by the Azure Digital Twins SDK as
+`ConditionNotMet` — means **an ETag precondition did not hold**:
+
+- `PATCH` with an `If-Match` header whose value is not the entity's current `$etag`
+  (digital twin, relationship, or component), or
+- `PUT …/digitaltwins/{id}` / `PUT …/relationships/{relationshipId}` with
+  `If-None-Match: *` when the entity already exists.
+
+Every write regenerates `$etag`, so a 412 almost always means *"somebody else changed
+this entity since you read it."* The fix is mechanical: re-`GET` the entity, take the
+fresh `$etag`, retry the `PATCH`. Omitting `If-Match` skips the check entirely
+(last-write-wins) — fine for idempotent upserts, wrong for concurrent edits.
+
+**An import job itself does not emit 412.** Twins/relationships inside a job are written
+with create-or-replace semantics that never evaluate `If-Match`. If you see a 412
+*"on resumption"*, it is one of these two look-alikes:
+
+1. **Concurrent writer (most likely).** Your SDK/application read a twin, the job
+   paused (DB connection lost, pod restart), then you `PATCH` it with the stale
+   `$etag` you read before the pause. Re-read and retry — above.
+2. **Azure blob append precondition.** The output blob is an *append blob*. Appending
+   at a stale position, or racing another instance, returns Azure's own
+   `412 Precondition Failed` (`AppendPositionConditionNotMet` / `BlobAlreadyExists`).
+   Only one instance may hold a job at a time — see [Import jobs](./import-jobs#failure-modes).
+
+## Global exception → HTTP status mapping
+
+The API funnels SDK exceptions through one handler (`ExceptionHandler`). The SDK
+exception hierarchy lives in `AgeDigitalTwins.Exceptions`; the `StatusCode` below is the
+HTTP status the handler writes.
+
+| Exception (`type`) | HTTP | Meaning / what to do |
+|---|---|---|
+| `ValidationFailedException` | 400 | Payload failed DTDL/property validation, or a JSON Patch could not be applied. Fix the payload; the `detail` names the violation. |
+| `InvalidAdtQueryException` | 400 | Query could not be parsed/executed (bad Cypher, unknown function). |
+| `DTDLParserParsingException` | 400 | DTDL models could not be parsed. Usually a malformed `$id`/`@id` (DTMI) or an unresolved reference. |
+| `NotSupportedException` | 400 | Feature/operation not supported in this build. |
+| `DigitalTwinBatchLimitExceededException` | 400 | Batch exceeds `Parameters:MaxBatchSize` (default 2000). Split it, or use an [import job](./import-jobs). |
+| `ArgumentException` / `ResolutionException` / `PostgresException` (framework) | 400 | Bad argument, unresolvable DTMI reference, or a PostgreSQL error the client caused. |
+| `ModelNotFoundException` | 404 | Referenced model (DTMI) does not exist. Create it first (`POST /models`). |
+| `DigitalTwinNotFoundException` | 404 | Twin id does not exist. |
+| `TargetTwinNotFoundException` | 404 | Relationship target twin does not exist. Create the target before the relationship. |
+| `RelationshipNotFoundException` | 404 | Relationship id does not exist on that twin. |
+| `ComponentNotFoundException` | 404 | Component name does not exist on the twin / in its model. |
+| `ModelAlreadyExistsException` | 409 | A model with the same DTMI already exists. `POST /models` is not an upsert. |
+| `ModelReferencesNotDeletedException` | 409 | Cannot delete a model that other models still reference. Delete dependents first. |
+| `PreconditionFailedException` | **412** | `If-Match`/`If-None-Match` ETag precondition failed (see above). Re-read, retry with the fresh `$etag`. |
+| `PgVectorNotAvailableException` | 503 | pgvector is not available in this database. Vector search/index endpoints are disabled; the rest of the API is unaffected. |
+| `NpgsqlException` "No suitable host was found" | 503 | No PostgreSQL host reachable (failover in progress, wrong endpoint). Retry. |
+| *(anything else)* | 500 | Unexpected server error. The `detail` carries the exception message; check server logs by timestamp. |
+| Rate limiting | 429 | Too many requests for the operation class. Back off; see [Configuration](../reference/configuration). |
+| Missing/invalid user id header (when `UserIdHeader` is required) | 401 | Supply `X-User-Id` (see [Authorization](../advanced-topics/authorization-architecture)). |
+
+`DatabaseConnectivityException` is an SDK-internal signal, not an HTTP response: during an
+import job it keeps the job `Running` and resumable instead of failing it (see below).
+
+## Endpoint error responses
+
+Success codes: `201` create import job · `204` update/delete/no-content · `200` reads and
+job actions. Every endpoint can also return the **global** failures above (401/429/500, and
+the 400/404 family from the table) — the rows below list only the *endpoint-specific* ones.
+
+### Digital twins
+
+| Endpoint | Specific errors |
+|---|---|
+| `GET /digitaltwins/{id}` | 404 `DigitalTwinNotFoundException` |
+| `PUT /digitaltwins/{id}` | 404 `ModelNotFoundException` (unknown `$metadata.$model`) · 412 `If-None-Match: *` but twin exists · 400 invalid twin JSON / `$dtId` mismatch / invalid `If-None-Match` value |
+| `PATCH /digitaltwins/{id}` | 404 twin missing · **412 `If-Match` ≠ current `$etag`** · 400 patch failed |
+| `DELETE /digitaltwins/{id}` | 404 twin missing |
+| `POST /digitaltwins` (batch) | 400 `DigitalTwinBatchLimitExceededException` above `MaxBatchSize`; per-item failures come back in the result body, not as HTTP errors |
+| `POST /digitaltwins/search`, `POST /digitaltwins/memory-search`, `POST /digitaltwins/memory-search/index` | 400 validation (missing vector, `excerptLength` out of 1–4000, missing `dimension`) · 503 `PgVectorNotAvailableException` |
+
+### Relationships
+
+| Endpoint | Specific errors |
+|---|---|
+| `GET /digitaltwins/{id}/relationships`, `…/incomingrelationships` | 404 source twin missing |
+| `GET /digitaltwins/{id}/relationships/{relationshipId}` | 404 twin or relationship missing |
+| `PUT /digitaltwins/{id}/relationships/{relationshipId}` | 404 source/target twin missing · 412 `If-None-Match: *` but relationship exists · 400 `$sourceId`/`$relationshipId` mismatch, invalid `If-None-Match` |
+| `PATCH …/relationships/{relationshipId}` | 404 twin/relationship missing · **412 `If-Match` ≠ current `$etag`** · 400 patch failed |
+| `DELETE …/relationships/{relationshipId}` | 404 twin or relationship missing |
+| `POST /relationships` (batch) | 400 above `MaxBatchSize`; per-item failures in the result body |
+
+### Components
+
+| Endpoint | Specific errors |
+|---|---|
+| `GET /digitaltwins/{twinId}/components/{componentName}` | 404 twin or component missing |
+| `PATCH /digitaltwins/{twinId}/components/{componentName}` | 404 twin/component missing · **412 `If-Match` ≠ current `$etag`** · 400 patch failed |
+
+### Models
+
+| Endpoint | Specific errors |
+|---|---|
+| `POST /models` | 400 `DTDLParserParsingException` · 409 `ModelAlreadyExistsException` |
+| `GET /models/{id}`, `PATCH /models/{id}` | 404 `ModelNotFoundException` |
+| `DELETE /models/{id}` | 404 missing · 409 `ModelReferencesNotDeletedException` |
+| `DELETE /models` (all) | 409 references not deleted |
+| `POST /models/search` | 400 bad search request |
+
+### Query & telemetry
+
+| Endpoint | Specific errors |
+|---|---|
+| `POST /query` | 400 `InvalidAdtQueryException` (unparseable Cypher), or empty body with neither `query` nor `continuationToken` |
+| `POST /digitaltwins/{id}/telemetry` | Errors come from the downstream telemetry sink, not this hop; the call itself is pass-through |
+
+### Import jobs
+
+| Endpoint | Specific errors |
+|---|---|
+| `PUT /jobs/imports/{id}` | 409 job id already exists (ids are not upserts, despite `PUT`) · 400 missing `inputBlobUri`/`outputBlobUri`, or the job could not acquire its lock |
+| `GET /jobs/imports/{id}` | 404 unknown job id |
+| `POST /jobs/imports/{id}/cancel` | 400 job not in `Notstarted`/`Running` |
+| `POST /jobs/imports/{id}/resume` | 400 job not `Running`/`Failed`, locked by another instance, or missing blob URIs · **412** ETag precondition from a nested write (rare; see top) · 500 unexpected |
+| `DELETE /jobs/imports/{id}` | 404 unknown job id |
+
+## Import-job failure modes
+
+A job does not fail as one thing. These are the distinct ways it can stop, and what each
+leaves behind:
+
+| Failure | Job ends as | Resumable? | Recovery |
+|---|---|---|---|
+| Database connection lost mid-stream | `Running`, no finish time (checkpoint kept) | Yes — background service resumes ≤2 min after the lock frees/expires | Nothing; or `POST …/resume` once the lock is free |
+| Pod/API restart | `Running` (lock lease expires after 5 min) | Yes, same as above | Nothing; wait for lease expiry |
+| Bad input line (invalid JSON, invalid twin/model) | Counts as an error item; job continues | n/a | Fix the line in the input blob, then resume — or accept `PartiallySucceeded` |
+| Bad header (`fileVersion` ≠ `1.0.0`, empty stream, first section not `Header`) | `Failed` immediately (fatal) | Yes, after fixing the input blob | Fix header, `POST …/resume` |
+| Input/output blob unreachable, expired SAS, wrong permissions | `Failed` (before start) or error in output log | Yes, after fixing the URI/permissions | Re-`PUT` is *not* an option (409) — fix access, then resume |
+| Output blob exists as a non-append blob (e.g. a BlockBlob) | `Failed` with "Blob must be an AppendBlob" | Yes, after replacing the output blob | Point output at a fresh/append blob |
+| Another instance holds the lock | Resume rejected: 400 "locked by another instance" | Wait | The holder is processing it (or dead ≤5 min); retry after the lease expires |
+| Concurrent append to the same output blob | Azure provider 412 (`ConditionNotMet`) in the output log | Yes | Ensure a single writer per job; never resume from two pods |
+
+Two consequences worth internalising:
+
+- **Resume continues the output log; it does not restart it.** Manual `POST …/resume`
+  appends to the existing output blob (S3/GCS: the object is re-uploaded whole on dispose;
+  Azure: append blob). A job resumed twice from different instances interleaves two logs.
+- **A `Failed` job whose lock is free can be resumed manually.** Resumption acquires the
+  job lock on demand (free or expired lease) and releases it when done. Before this was
+  fixed, manual resume always failed with *"not locked by this instance"* and only the
+  background service could resume — if you still see that message you are on an older build.
+
+## See also
+
+- [Import jobs](./import-jobs) — formats, statuses, permissions
+- [Logging & diagnostics](../advanced-topics/logs-diagnostics) — where job error detail lands
+- [Configuration](../reference/configuration) — `MaxBatchSize`, rate limits, `JobsEnabled`

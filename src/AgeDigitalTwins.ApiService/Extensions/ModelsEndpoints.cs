@@ -82,7 +82,9 @@ public static class ModelsEndpoints
             .RequirePermission(ResourceType.Models, PermissionAction.Write)
             .RequireRateLimiting("AdminOperations")
             .WithName("CreateModels")
-            .WithSummary("Creates new models in the digital twins graph.");
+            .WithSummary("Creates new models in the digital twins graph.")
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status409Conflict);
 
         modelsGroup
             .MapDelete(
@@ -131,7 +133,8 @@ public static class ModelsEndpoints
             .RequirePermission(ResourceType.Models, PermissionAction.Read)
             .RequireRateLimiting("AdminOperations")
             .WithName("GetModel")
-            .WithSummary("Retrieves a specific model by its ID.");
+            .WithSummary("Retrieves a specific model by its ID.")
+            .ProducesProblem(StatusCodes.Status404NotFound);
 
         modelsGroup
             .MapDelete(
@@ -150,7 +153,9 @@ public static class ModelsEndpoints
             .RequirePermission(ResourceType.Models, PermissionAction.Delete)
             .RequireRateLimiting("AdminOperations")
             .WithName("DeleteModel")
-            .WithSummary("Deletes a specific model by its ID.");
+            .WithSummary("Deletes a specific model by its ID.")
+            .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status409Conflict);
 
         modelsGroup
             .MapPatch(
@@ -170,7 +175,9 @@ public static class ModelsEndpoints
             .RequirePermission(ResourceType.Models, PermissionAction.Write)
             .RequireRateLimiting("AdminOperations")
             .WithName("UpdateModel")
-            .WithSummary("Updates a model by its ID using JSON Patch.");
+            .WithSummary("Updates a model by its ID using JSON Patch.")
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status404NotFound);
 
         modelsGroup
             .MapPost(
@@ -194,7 +201,8 @@ public static class ModelsEndpoints
             .RequirePermission(ResourceType.Models, PermissionAction.Read)
             .RequireRateLimiting("AdminOperations")
             .WithName("SearchModels")
-            .WithSummary("Searches models using lexical and/or vector similarity.");
+            .WithSummary("Searches models using lexical and/or vector similarity.")
+            .ProducesProblem(StatusCodes.Status400BadRequest);
 
         return app;
     }

@@ -56,7 +56,8 @@ public static class RelationshipsEndpoints
             .RequirePermission(ResourceType.Relationships, PermissionAction.Read)
             .RequireRateLimiting("LightOperations")
             .WithName("ListIncomingRelationships")
-            .WithSummary("Lists all incoming relationships for a digital twin.");
+            .WithSummary("Lists all incoming relationships for a digital twin.")
+            .ProducesProblem(StatusCodes.Status404NotFound);
 
         // GET Relationships - Light read operation
         relationshipsGroup
@@ -102,7 +103,8 @@ public static class RelationshipsEndpoints
             .RequirePermission(ResourceType.Relationships, PermissionAction.Read)
             .RequireRateLimiting("LightOperations")
             .WithName("ListRelationships")
-            .WithSummary("Lists all relationships for a digital twin.");
+            .WithSummary("Lists all relationships for a digital twin.")
+            .ProducesProblem(StatusCodes.Status404NotFound);
 
         // GET Single Relationship - Light read operation
         relationshipsGroup
@@ -126,7 +128,8 @@ public static class RelationshipsEndpoints
             .RequireRateLimiting("LightOperations")
             .WithName("GetRelationship")
             .WithSummary("Retrieves a specific relationship by its ID.")
-            .Produces<BasicRelationship>();
+            .Produces<BasicRelationship>()
+            .ProducesProblem(StatusCodes.Status404NotFound);
 
         // PUT Relationship - Heavy create/replace operation
         relationshipsGroup
@@ -165,7 +168,10 @@ public static class RelationshipsEndpoints
             .RequireRateLimiting("HeavyOperations")
             .WithName("CreateOrReplaceRelationship")
             .WithSummary("Creates or replaces a relationship for a digital twin.")
-            .Produces<BasicRelationship>();
+            .Produces<BasicRelationship>()
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status412PreconditionFailed);
 
         // PATCH Relationship - Heavy update operation
         relationshipsGroup
@@ -196,7 +202,10 @@ public static class RelationshipsEndpoints
             .RequirePermission(ResourceType.Relationships, PermissionAction.Write)
             .RequireRateLimiting("HeavyOperations")
             .WithName("UpdateRelationship")
-            .WithSummary("Updates a specific relationship for a digital twin.");
+            .WithSummary("Updates a specific relationship for a digital twin.")
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status412PreconditionFailed);
 
         // DELETE Relationship - Heavy delete operation
         relationshipsGroup
@@ -216,7 +225,8 @@ public static class RelationshipsEndpoints
             .RequirePermission(ResourceType.Relationships, PermissionAction.Delete)
             .RequireRateLimiting("HeavyOperations")
             .WithName("DeleteRelationship")
-            .WithSummary("Deletes a specific relationship for a digital twin.");
+            .WithSummary("Deletes a specific relationship for a digital twin.")
+            .ProducesProblem(StatusCodes.Status404NotFound);
 
         // POST /relationships - Batch create/replace relationships
         var batchRelationshipsGroup = app.MapGroup("/relationships").WithTags("Relationships");
@@ -246,7 +256,8 @@ public static class RelationshipsEndpoints
                 + "ceiling (Parameters:MaxBatchSize, default 2000) are rejected with a 400. "
                 + "Larger imports must use an import job."
             )
-            .Produces<BatchRelationshipResult>();
+            .Produces<BatchRelationshipResult>()
+            .ProducesProblem(StatusCodes.Status400BadRequest);
 
         return app;
     }

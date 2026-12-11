@@ -35,7 +35,8 @@ public static class DigitalTwinsEndpoints
             .RequireRateLimiting("LightOperations")
             .WithName("GetDigitalTwin")
             .WithSummary("Retrieves a digital twin by its ID.")
-            .Produces<BasicDigitalTwin>();
+            .Produces<BasicDigitalTwin>()
+            .ProducesProblem(StatusCodes.Status404NotFound);
 
         // PUT Digital Twin - Heavy create/replace operation
         digitalTwinsGroup
@@ -64,7 +65,10 @@ public static class DigitalTwinsEndpoints
             .RequireRateLimiting("HeavyOperations")
             .WithName("CreateOrReplaceDigitalTwin")
             .WithSummary("Creates or replaces a digital twin by its ID.")
-            .Produces<BasicDigitalTwin>();
+            .Produces<BasicDigitalTwin>()
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status412PreconditionFailed);
 
         // PATCH Digital Twin - Heavy update operation
         digitalTwinsGroup
@@ -87,7 +91,10 @@ public static class DigitalTwinsEndpoints
             .RequirePermission(ResourceType.DigitalTwins, PermissionAction.Write)
             .RequireRateLimiting("HeavyOperations")
             .WithName("UpdateDigitalTwin")
-            .WithSummary("Updates a digital twin by its ID.");
+            .WithSummary("Updates a digital twin by its ID.")
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status412PreconditionFailed);
 
         // DELETE Digital Twin - Heavy delete operation
         digitalTwinsGroup
@@ -106,7 +113,8 @@ public static class DigitalTwinsEndpoints
             .RequirePermission(ResourceType.DigitalTwins, PermissionAction.Delete)
             .RequireRateLimiting("HeavyOperations")
             .WithName("DeleteDigitalTwin")
-            .WithSummary("Deletes a digital twin by its ID.");
+            .WithSummary("Deletes a digital twin by its ID.")
+            .ProducesProblem(StatusCodes.Status404NotFound);
 
         // POST /digitaltwins - Batch create/replace digital twins
         digitalTwinsGroup
@@ -135,7 +143,8 @@ public static class DigitalTwinsEndpoints
                 + "ceiling (Parameters:MaxBatchSize, default 2000) are rejected with a 400. "
                 + "Larger imports must use an import job."
             )
-            .Produces<BatchDigitalTwinResult>();
+            .Produces<BatchDigitalTwinResult>()
+            .ProducesProblem(StatusCodes.Status400BadRequest);
 
         // POST /digitaltwins/search - Hybrid search endpoint
         digitalTwinsGroup
@@ -162,7 +171,8 @@ public static class DigitalTwinsEndpoints
             .WithName("SearchDigitalTwins")
             .WithSummary(
                 "Performs a hybrid search on digital twins using vector similarity and metadata filter."
-            );
+            )
+            .ProducesProblem(StatusCodes.Status400BadRequest);
 
         // POST /digitaltwins/memory-search - Scoped vector memory search.
         // Scope predicates are applied in the database before ranking and Limit.

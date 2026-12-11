@@ -781,12 +781,35 @@ public partial class AgeDigitalTwinsClient
     /// <summary>
     /// Resumes a specific import job from its checkpoint.
     /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Locking: if this instance already owns the job lock, it is used as-is.
+    /// Otherwise the lock is acquired here when it is free or expired. A lock held
+    /// (unexpired) by another instance is rejected with
+    /// <see cref="InvalidOperationException"/> — the job is being processed
+    /// elsewhere and resuming it here would corrupt the checkpoint position and
+    /// double-append to the output blob.
+    /// </para>
+    /// <para>
+    /// The lock acquired here is released when execution finishes. Callers that
+    /// pre-acquired the lock (for example the background resumption service)
+    /// keep ownership after this call returns and must release it themselves —
+    /// detect that case with <c>JobService.IsJobLockedByCurrentInstanceAsync</c>
+    /// before calling, or simply always release afterwards: releasing a lock
+    /// this instance no longer owns is a no-op in the job store.
+    /// </para>
+    /// </remarks>
     /// <param name="jobId">The job identifier.</param>
     /// <param name="inputStream">The input stream containing ND-JSON data.</param>
     /// <param name="outputStream">The output stream for logging and progress.</param>
     /// <param name="cancellationToken">The cancellation token.</param>
     /// <returns>The updated job record.</returns>
-    /// <exception cref="InvalidOperationException">Thrown when job is not in a resumable state.</exception>
+    /// <exception cref="ArgumentException">Thrown when <paramref name="jobId"/> is null or empty.</exception>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="inputStream"/> or <paramref name="outputStream"/> is null.</exception>
+    /// <exception cref="InvalidOperationException">
+    /// Thrown when the job is locked (unexpired) by another instance, or when the
+    /// job record does not exist. Mapped to HTTP 400 by the REST API.
+    /// </exception>
     public async Task<JobRecord> ResumeImportJobAsync(
         string jobId,
         Stream inputStream,
@@ -803,60 +826,95 @@ public partial class AgeDigitalTwinsClient
         if (outputStream == null)
             throw new ArgumentNullException(nameof(outputStream));
 
-        // Check if we have a lock on this job
-        var lockInfo = await JobService.GetJobLockInfoAsync(jobId, cancellationToken);
-        if (lockInfo?.IsExpired != false)
+        // Ownership check + acquire-on-demand (#135).
+        //
+        // The previous guard required a lock owned by this instance
+        // (`lockInfo?.IsExpired != false` → throw) but never acquired one.
+        // The HTTP resume endpoint never pre-acquires a lock either — it only
+        // rejects jobs locked by *another* instance — so a manual
+        // `POST /jobs/imports/{id}/resume` against a Failed job whose lock was
+        // free/expired could never succeed: the client always 400'd with
+        // "not locked by this instance". Only the background resumption service,
+        // which acquires the lock before calling, could resume.
+        //
+        // Acquire the lock here when it is free or expired; reject only a live
+        // lock owned by another instance. `TryAcquireJobLockAsync` already
+        // implements exactly that predicate (free or expired lease), and throws
+        // InvalidOperationException when the job record does not exist.
+        var lockAcquiredHere = false;
+        if (!await JobService.IsJobLockedByCurrentInstanceAsync(jobId, cancellationToken))
         {
-            throw new InvalidOperationException(
-                $"Job {jobId} is not locked by this instance or lock has expired"
+            var acquired = await JobService.TryAcquireJobLockAsync(
+                jobId,
+                cancellationToken: cancellationToken
             );
-        }
-
-        // Load checkpoint for this job - if none exists, start from the beginning
-        var checkpoint = await JobService.LoadCheckpointAsync(jobId, cancellationToken);
-        if (checkpoint == null)
-        {
-            // No checkpoint found - restart the job from the beginning
-            // This can happen if the job was interrupted before any checkpoint was saved
-            checkpoint = new ImportJobCheckpoint { JobId = jobId };
-        }
-
-        // Resume execution from checkpoint
-        var options = new ImportJobOptions
-        {
-            BatchSize = DefaultBatchSize,
-            CheckpointInterval = DefaultCheckpointInterval,
-        };
-
-        var result = await StreamingImportJob.ExecuteWithCheckpointAsync(
-            this,
-            inputStream,
-            outputStream,
-            jobId,
-            checkpoint,
-            options,
-            cancellationToken
-        );
-
-        // Update job record with final result
-        // Update job record with final result
-        await JobService.UpdateJobStatusAsync(
-            jobId,
-            result.Status,
-            resultData: new
+            if (!acquired)
             {
-                modelsCreated = result.ModelsCreated,
-                twinsCreated = result.TwinsCreated,
-                relationshipsCreated = result.RelationshipsCreated,
-                errorCount = result.ErrorCount,
-                resumed = true,
-                resumedAt = DateTime.UtcNow,
-            },
-            errorData: result.Error,
-            cancellationToken: cancellationToken
-        );
+                throw new InvalidOperationException(
+                    $"Job {jobId} is locked by another instance and cannot be resumed here."
+                );
+            }
 
-        return result;
+            lockAcquiredHere = true;
+        }
+
+        try
+        {
+            // Load checkpoint for this job - if none exists, start from the beginning
+            var checkpoint = await JobService.LoadCheckpointAsync(jobId, cancellationToken);
+            if (checkpoint == null)
+            {
+                // No checkpoint found - restart the job from the beginning
+                // This can happen if the job was interrupted before any checkpoint was saved
+                checkpoint = new ImportJobCheckpoint { JobId = jobId };
+            }
+
+            // Resume execution from checkpoint
+            var options = new ImportJobOptions
+            {
+                BatchSize = DefaultBatchSize,
+                CheckpointInterval = DefaultCheckpointInterval,
+            };
+
+            var result = await StreamingImportJob.ExecuteWithCheckpointAsync(
+                this,
+                inputStream,
+                outputStream,
+                jobId,
+                checkpoint,
+                options,
+                cancellationToken
+            );
+
+            // Update job record with final result
+            // Update job record with final result
+            await JobService.UpdateJobStatusAsync(
+                jobId,
+                result.Status,
+                resultData: new
+                {
+                    modelsCreated = result.ModelsCreated,
+                    twinsCreated = result.TwinsCreated,
+                    relationshipsCreated = result.RelationshipsCreated,
+                    errorCount = result.ErrorCount,
+                    resumed = true,
+                    resumedAt = DateTime.UtcNow,
+                },
+                errorData: result.Error,
+                cancellationToken: cancellationToken
+            );
+
+            return result;
+        }
+        finally
+        {
+            // Only release a lock acquired by this call. A pre-acquired lock
+            // (background resumption service) stays with its owner.
+            if (lockAcquiredHere)
+            {
+                await JobService.ReleaseJobLockAsync(jobId, CancellationToken.None);
+            }
+        }
     }
 
     /// <summary>

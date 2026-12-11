@@ -38,7 +38,8 @@ public static class ComponentsEndpoints
             .RequireRateLimiting("LightOperations")
             .WithName("GetComponent")
             .WithSummary("Retrieves a component from a digital twin by its name.")
-            .Produces<BasicDigitalTwinComponent>();
+            .Produces<BasicDigitalTwinComponent>()
+            .ProducesProblem(StatusCodes.Status404NotFound);
 
         // PATCH Component - Heavy update operation
         componentsGroup
@@ -69,7 +70,10 @@ public static class ComponentsEndpoints
             .RequirePermission(ResourceType.DigitalTwins, PermissionAction.Write)
             .RequireRateLimiting("HeavyOperations")
             .WithName("UpdateComponent")
-            .WithSummary("Updates a component on a digital twin using a JSON patch.");
+            .WithSummary("Updates a component on a digital twin using a JSON patch.")
+            .ProducesProblem(StatusCodes.Status400BadRequest)
+            .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status412PreconditionFailed);
 
         return app;
     }
