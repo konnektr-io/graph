@@ -9,11 +9,12 @@ Complete guide to archiving digital twin history in Azure Data Explorer (Kusto) 
 
 This guide shows you how to use [Event Routing](../concepts/event-routing) with Azure Data Explorer to create a complete, queryable history of your digital twin graph.
 
-Once configured, every change to your graph—property updates, twin lifecycle events, relationship changes—is automatically archived to Kusto tables optimized for time-series queries.
+Once configured, every change to your graph—property updates, twin lifecycle events, relationship changes—is automatically archived to Kusto tables optimized for time-series queries. Telemetry readings are archived in a separate table when a `Telemetry` route targets the sink.
 
 ### What You'll Learn
 
 - Configure Data History routing to Azure Data Explorer
+- Archive telemetry readings in Kusto
 - Understand the data schema and tables
 - Run temporal queries to reconstruct historical state
 - Use Kusto's graph capabilities for historical analysis
@@ -102,7 +103,12 @@ events:
     eventRoutes:
       - sinkName: DataHistorySink
         eventFormat: DataHistory
+      - sinkName: DataHistorySink
+        eventFormat: Telemetry
 ```
+
+Telemetry needs its own route: `DataHistory` selects only twin and relationship changes, while
+`Telemetry` selects only telemetry messages. Both routes can point at the same sink.
 
 ### Step 4: Verify Tables
 
@@ -116,6 +122,24 @@ You should see:
 - `AdtPropertyEvents`
 - `AdtTwinLifeCycleEvents`
 - `AdtRelationshipLifeCycleEvents`
+
+If you route telemetry, create the telemetry table once before the first message arrives:
+
+```kusto
+.create table AdtTelemetryEvents (
+    TimeStamp: datetime,
+    SourceTimeStamp: datetime,
+    ServiceId: string,
+    Id: string,
+    ComponentName: string,
+    MessageId: string,
+    ModelId: string,
+    Payload: dynamic
+)
+```
+
+The sink uses an inline JSON ingestion mapping, so no stored mapping needs to be created. Set
+`TelemetryEventsTable` on the sink if you prefer a different table name.
 
 Data will start flowing immediately. Check within a few minutes:
 
@@ -234,6 +258,34 @@ Stores relationship creation and deletion events.
 |----------------|------|--------|--------|--------|
 | rel-001 | feeds | Create | pump-01 | tank-01 |
 | rel-002 | monitors | Create | sensor-01 | pump-01 |
+
+### AdtTelemetryEvents
+
+One row per telemetry message, written only when a `Telemetry` route targets the sink. The
+payload is kept intact in `Payload` (`dynamic`) rather than split into columns, because telemetry
+keys are not stable across senders.
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `TimeStamp` | datetime | Publish time (CloudEvent `time`) |
+| `SourceTimeStamp` | datetime | Payload `timestamp`, when present |
+| `ServiceId` | string | Graph instance URI |
+| `Id` | string | Twin ID (the parent twin for component telemetry) |
+| `ComponentName` | string | Component name; empty for twin-level telemetry |
+| `MessageId` | string | Caller's `messageId`, or the generated CloudEvent id |
+| `ModelId` | string | DTDL model ID (DTMI), when carried by the event |
+| `Payload` | dynamic | Telemetry payload as published |
+
+```kusto
+AdtTelemetryEvents
+| where Id == "sensor-temp-01" and TimeStamp > ago(1h)
+| project TimeStamp, Temperature = todouble(Payload.temperature)
+| render timechart
+```
+
+Telemetry dwarfs property history. Prefer a retention policy on this table (for example
+`.alter-merge table AdtTelemetryEvents policy retention softdelete = 30d`) over shipping one by
+default, combined with the ingestion-batching policy used for the other history tables.
 
 ## Temporal Queries
 

@@ -361,6 +361,7 @@ Configured under `EventSinks:Kusto` as an array.
 | `PropertyEventsTable` | No | Table name for property change events (`AdtPropertyEvents` by convention) |
 | `TwinLifeCycleEventsTable` | No | Table name for twin lifecycle events (`AdtTwinLifeCycleEvents` by convention) |
 | `RelationshipLifeCycleEventsTable` | No | Table name for relationship lifecycle events (`AdtRelationshipLifeCycleEvents` by convention) |
+| `TelemetryEventsTable` | No | Table name for telemetry messages (`AdtTelemetryEvents` by convention; requires a `Telemetry` route) |
 | `TenantId` | Yes | Azure AD tenant ID |
 | `ClientId` | Yes | Service principal client ID |
 | `ClientSecret` | Yes | Service principal client secret |
@@ -380,6 +381,7 @@ Configured under `EventSinks:Postgres` as an array.
 | `PropertyEventsTable` | No | `adt_property_events` | Table for property change events |
 | `TwinLifeCycleEventsTable` | No | `adt_twin_lifecycle_events` | Table for twin lifecycle events |
 | `RelationshipLifeCycleEventsTable` | No | `adt_relationship_lifecycle_events` | Table for relationship lifecycle events |
+| `TelemetryEventsTable` | No | `adt_telemetry_events` | Table for telemetry messages (created on the first telemetry event) |
 | `TrackLastUpdatedBy` | No | Inherits from `Parameters:TrackLastUpdatedBy` | When true, adds an `updated_by` column to every history table |
 | `EventTypeMappings` | No | — | Maps `SinkEventType` to custom CloudEvent types |
 
@@ -392,7 +394,7 @@ Configured under `EventRoutes` as an array. Routes map event types to sinks.
 | Key | Required | Description |
 |-----|----------|-------------|
 | `SinkName` | Yes | Must match a sink's `Name` |
-| `EventFormat` | No | Output format: `EventNotification` (default) or `DataHistory` |
+| `EventFormat` | No | Output format: `EventNotification` (default), `DataHistory`, or `Telemetry` |
 | `TypeMappings` | No | Dictionary mapping `SinkEventType` to destination-specific keys (e.g., Kafka topic, Kusto table) |
 
 #### SinkEventType Enum

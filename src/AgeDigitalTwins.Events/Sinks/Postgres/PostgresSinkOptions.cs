@@ -34,6 +34,12 @@ public class PostgresSinkOptions : SinkOptions
     public string? RelationshipLifeCycleEventsTable { get; set; }
 
     /// <summary>
+    /// Table for telemetry messages. Defaults to <c>adt_telemetry_events</c>. The table is
+    /// created on the first telemetry event, not on every upgrade.
+    /// </summary>
+    public string? TelemetryEventsTable { get; set; }
+
+    /// <summary>
     /// When enabled, the <c>updated_by</c> column is created and populated with the
     /// <c>updatedBy</c> value carried by the event. Mirrors the Kusto sink behaviour; the
     /// flag is set from <c>Parameters:TrackLastUpdatedBy</c> of the events service.

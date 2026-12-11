@@ -17,6 +17,7 @@ public class KustoEventSink : IEventSink, IDisposable
     private readonly IKustoQueuedIngestClient _ingestClient;
     private readonly ILogger _logger;
     private readonly Dictionary<string, KustoQueuedIngestionProperties> _ingestionProperties;
+    private readonly string _telemetryEventType;
     private bool _isHealthy = true;
 
     public KustoEventSink(KustoSinkOptions options, TokenCredential credential, ILogger logger)
@@ -87,10 +88,27 @@ public class KustoEventSink : IEventSink, IDisposable
                     },
                 }
             },
+            {
+                SinkEventType.Telemetry,
+                new KustoQueuedIngestionProperties(
+                    _options.Database,
+                    _options.TelemetryEventsTable ?? "AdtTelemetryEvents"
+                )
+                {
+                    ReportLevel = IngestionReportLevel.FailuresAndSuccesses,
+                    ReportMethod = IngestionReportMethod.Table,
+                    Format = DataSourceFormat.json,
+                    IngestionMapping = new IngestionMapping
+                    {
+                        IngestionMappingKind = IngestionMappingKind.Json,
+                        IngestionMappings = BuildTelemetryEventMappings(),
+                    },
+                }
+            },
         };
 
-        var mappings =
-            _options.EventTypeMappings ?? CloudEventFactory.DefaultDataHistoryTypeMapping;
+        var mappings = TelemetryHistoryEvent.WithTelemetryMapping(_options.EventTypeMappings);
+        _telemetryEventType = mappings[SinkEventType.Telemetry];
 
         // Build the _ingestionProperties dictionary using mapped event types if present
         _ingestionProperties = [];
@@ -146,7 +164,15 @@ public class KustoEventSink : IEventSink, IDisposable
                 {
                     foreach (var cloudEvent in eventGroup)
                     {
-                        if (cloudEvent.Data is not JsonObject data)
+                        var isTelemetry = string.Equals(
+                            eventType,
+                            _telemetryEventType,
+                            StringComparison.Ordinal
+                        );
+                        var body = isTelemetry
+                            ? TelemetryHistoryEvent.CreateBody(cloudEvent)
+                            : cloudEvent.Data as JsonObject;
+                        if (body is null)
                         {
                             _logger.LogError(
                                 "Skipping event for sink '{SinkName}': Data must be a JSON object",
@@ -155,7 +181,7 @@ public class KustoEventSink : IEventSink, IDisposable
                             continue;
                         }
 
-                        var jsonData = JsonSerializer.Serialize(data);
+                        var jsonData = JsonSerializer.Serialize(body);
                         await writer.WriteLineAsync(jsonData);
                     }
                 }
@@ -282,6 +308,18 @@ public class KustoEventSink : IEventSink, IDisposable
         }
         return mappings;
     }
+
+    internal static List<ColumnMapping> BuildTelemetryEventMappings() =>
+    [
+        new("TimeStamp", "datetime", new() { { MappingConsts.Path, "$.timeStamp" } }),
+        new("SourceTimeStamp", "datetime", new() { { MappingConsts.Path, "$.sourceTimeStamp" } }),
+        new("ServiceId", "string", new() { { MappingConsts.Path, "$.serviceId" } }),
+        new("Id", "string", new() { { MappingConsts.Path, "$.id" } }),
+        new("ComponentName", "string", new() { { MappingConsts.Path, "$.componentName" } }),
+        new("MessageId", "string", new() { { MappingConsts.Path, "$.messageId" } }),
+        new("ModelId", "string", new() { { MappingConsts.Path, "$.modelId" } }),
+        new("Payload", "dynamic", new() { { MappingConsts.Path, "$.payload" } }),
+    ];
 
     public void Dispose()
     {
