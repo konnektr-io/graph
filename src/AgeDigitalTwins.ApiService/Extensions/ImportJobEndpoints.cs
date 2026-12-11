@@ -36,7 +36,8 @@ public static class ImportJobEndpoints
             .Produces<ImportJob>(StatusCodes.Status201Created)
             .ProducesValidationProblem()
             .ProducesProblem(StatusCodes.Status400BadRequest)
-            .ProducesProblem(StatusCodes.Status409Conflict);
+            .ProducesProblem(StatusCodes.Status409Conflict)
+            .ProducesProblem(StatusCodes.Status500InternalServerError);
 
         // Get Import Job by ID
         jobs.MapGet("/{id}", GetImportJobAsync)
@@ -93,7 +94,9 @@ public static class ImportJobEndpoints
             )
             .Produces<ImportJob>()
             .ProducesProblem(StatusCodes.Status400BadRequest)
-            .ProducesProblem(StatusCodes.Status404NotFound);
+            .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status412PreconditionFailed)
+            .ProducesProblem(StatusCodes.Status500InternalServerError);
     }
 
     private static async Task<
@@ -325,12 +328,16 @@ public static class ImportJobEndpoints
                 );
             }
 
-            // Get blob streams
+            // Get blob streams. appendMode: true so a manual resume continues the
+            // existing result log (like the background resumption service) instead
+            // of truncating it; on Azure this also avoids an append-position
+            // precondition (412 ConditionNotMet) when the blob already exists.
             await using var inputStream = await blobStorageService.GetReadStreamAsync(
                 new Uri(inputBlobUri)
             );
             await using var outputStream = await blobStorageService.GetWriteStreamAsync(
-                new Uri(outputBlobUri)
+                new Uri(outputBlobUri),
+                appendMode: true
             );
 
             // Resume the job
@@ -342,6 +349,17 @@ public static class ImportJobEndpoints
             );
 
             return TypedResults.Ok(new ImportJob(result));
+        }
+        catch (AgeDigitalTwins.Exceptions.PreconditionFailedException ex)
+        {
+            // ETag precondition (412) — surfaces when a nested SDK call during
+            // resumption evaluates If-Match/If-None-Match against a stale $etag.
+            // Kept distinct from the generic 500 so clients can re-read + retry.
+            return TypedResults.Problem(
+                detail: ex.Message,
+                statusCode: StatusCodes.Status412PreconditionFailed,
+                title: "Precondition Failed"
+            );
         }
         catch (InvalidOperationException ex)
         {

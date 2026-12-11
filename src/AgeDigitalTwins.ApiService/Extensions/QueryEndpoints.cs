@@ -69,7 +69,8 @@ public static class QueryEndpoints
             .WithName("Query")
             .WithTags("Query")
             .WithSummary("Executes a query against the digital twins graph with pagination.")
-            .Produces<Page<JsonDocument?>>();
+            .Produces<Page<JsonDocument?>>()
+            .ProducesProblem(StatusCodes.Status400BadRequest);
 
         return app;
     }

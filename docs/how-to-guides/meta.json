@@ -7,6 +7,7 @@
         "using-azure-digital-twins-sdks",
         "graph-explorer",
         "import-jobs",
+        "errors-and-failure-modes",
         "scoped-vector-memory-search",
         "working-with-telemetry",
         "working-with-components",
