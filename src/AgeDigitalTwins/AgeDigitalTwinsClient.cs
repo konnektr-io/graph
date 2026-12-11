@@ -33,6 +33,12 @@ public partial class AgeDigitalTwinsClient : IAsyncDisposable
     private readonly bool _returnTwinLevelLastUpdatedBy;
     private readonly bool _returnRelationshipMetadata;
 
+    /// <summary>
+    /// Jobs currently executing on this client (and therefore on this process).
+    /// The distributed lock says "somebody is running this"; this set says "*we* are".
+    /// </summary>
+    private readonly JobExecutionRegistry _jobExecutions = new();
+
     private static readonly ActivitySource ActivitySource = new("AgeDigitalTwins.SDK", "1.0.0");
 
     /// <summary>

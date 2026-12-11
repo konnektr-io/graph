@@ -95,6 +95,7 @@ public static class ImportJobEndpoints
             .Produces<ImportJob>()
             .ProducesProblem(StatusCodes.Status400BadRequest)
             .ProducesProblem(StatusCodes.Status404NotFound)
+            .ProducesProblem(StatusCodes.Status409Conflict)
             .ProducesProblem(StatusCodes.Status412PreconditionFailed)
             .ProducesProblem(StatusCodes.Status500InternalServerError);
     }
@@ -330,8 +331,9 @@ public static class ImportJobEndpoints
 
             // Get blob streams. appendMode: true so a manual resume continues the
             // existing result log (like the background resumption service) instead
-            // of truncating it; on Azure this also avoids an append-position
-            // precondition (412 ConditionNotMet) when the blob already exists.
+            // of truncating it. The Azure provider appends whole blocks without a
+            // position/ETag precondition, so a resumed writer cannot fail with
+            // 412 ConditionNotMet because the blob grew since it was opened (#137).
             await using var inputStream = await blobStorageService.GetReadStreamAsync(
                 new Uri(inputBlobUri)
             );
@@ -349,6 +351,15 @@ public static class ImportJobEndpoints
             );
 
             return TypedResults.Ok(new ImportJob(result));
+        }
+        catch (AgeDigitalTwins.Exceptions.JobAlreadyRunningException ex)
+        {
+            // This instance (not another replica) is already executing the job.
+            return TypedResults.Problem(
+                detail: ex.Message,
+                statusCode: StatusCodes.Status409Conflict,
+                title: "Job Already Running"
+            );
         }
         catch (AgeDigitalTwins.Exceptions.PreconditionFailedException ex)
         {

@@ -98,6 +98,12 @@ public static class StreamingImportJob
         using var combinedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         var combinedToken = combinedCts.Token;
 
+        // Set when the lease could not be renewed: another instance may (or already
+        // did) take the job over, so this run must stop writing and leave the job
+        // Running for resumption instead of racing the new owner (#137).
+        var lockLost = 0;
+        var heartbeatBusy = 0;
+
         try
         {
             // Use the options if provided, otherwise create default options with client defaults
@@ -108,16 +114,68 @@ public static class StreamingImportJob
                 HeartbeatInterval = client.DefaultHeartbeatInterval,
             };
 
-            // Create a timer for periodic heartbeat updates and cancellation checks
+            // Best-effort log write: a broken output sink must never take the process
+            // down from inside a timer callback (async void).
+            async Task TryLogWarningAsync(string warning)
+            {
+                try
+                {
+                    await LogAsync(
+                        outputStream,
+                        jobId,
+                        "Warning",
+                        new { warning },
+                        CancellationToken.None
+                    );
+                }
+                catch
+                {
+                    // Nothing useful left to write to; the API log records the loss.
+                }
+            }
+
+            // Create a timer for periodic lease renewal and cancellation checks
             using var heartbeatTimer = new Timer(
                 async _ =>
                 {
+                    // A renewal that takes longer than the interval must not stack up
+                    // callbacks that append to the output stream concurrently.
+                    if (Interlocked.Exchange(ref heartbeatBusy, 1) == 1)
+                    {
+                        return;
+                    }
+
                     try
                     {
-                        await client.JobService.RenewJobLockHeartbeatAsync(
-                            jobId,
-                            cancellationToken
-                        );
+                        bool renewed;
+                        try
+                        {
+                            renewed = await client.JobService.RenewJobLockHeartbeatAsync(
+                                jobId,
+                                CancellationToken.None
+                            );
+                        }
+                        catch (Exception ex)
+                        {
+                            // Log heartbeat failure but don't stop the job on a
+                            // transient database blip; the next tick retries.
+                            await TryLogWarningAsync($"Heartbeat renewal failed: {ex.Message}");
+                            return;
+                        }
+
+                        if (!renewed)
+                        {
+                            // The lease expired or was taken over. Keep writing and
+                            // two instances corrupt the same checkpoint and output log.
+                            Interlocked.Exchange(ref lockLost, 1);
+                            await TryLogWarningAsync(
+                                "Lost the job lock (lease expired or taken over by another "
+                                    + "instance). Stopping this run; the job stays Running and is "
+                                    + "resumed by whoever owns the lock."
+                            );
+                            combinedCts.Cancel();
+                            return;
+                        }
 
                         // Check if cancellation has been requested in the database
                         var currentJob = await client.JobService.GetJobAsync(
@@ -138,14 +196,13 @@ public static class StreamingImportJob
                     }
                     catch (Exception ex)
                     {
-                        // Log heartbeat failure but don't stop the job
-                        await LogAsync(
-                            outputStream,
-                            jobId,
-                            "Warning",
-                            new { warning = $"Heartbeat renewal failed: {ex.Message}" },
-                            CancellationToken.None
-                        );
+                        // Never let a callback exception escape: `async void` would
+                        // crash the process.
+                        await TryLogWarningAsync($"Heartbeat failed: {ex.Message}");
+                    }
+                    finally
+                    {
+                        Interlocked.Exchange(ref heartbeatBusy, 0);
                     }
                 },
                 null,
@@ -200,6 +257,44 @@ public static class StreamingImportJob
                 && !cancellationToken.IsCancellationRequested
             )
         {
+            if (Volatile.Read(ref lockLost) != 0)
+            {
+                // Fenced by the lease: this run no longer owns the job, so stop quietly
+                // and leave it Running. It must NOT be recorded as Cancelled or Failed —
+                // the instance that holds the lock resumes it from the checkpoint.
+                result.LastActionDateTime = DateTime.UtcNow;
+                result.Error = new JobError
+                {
+                    Code = "JobLockLostException",
+                    Message =
+                        "This instance lost the job lock and stopped writing; the job "
+                        + "remains Running and is resumed by the lock owner.",
+                    Details = new Dictionary<string, object>
+                    {
+                        { "lockLost", true },
+                        { "resumable", true },
+                        { "timestamp", DateTime.UtcNow.ToString("o") },
+                    },
+                };
+
+                try
+                {
+                    await LogAsync(
+                        outputStream,
+                        jobId,
+                        "Warning",
+                        new { status = "Stopped after losing the job lock", resumable = true },
+                        CancellationToken.None
+                    );
+                }
+                catch
+                {
+                    // The output sink may be the thing that broke; the API log has the loss.
+                }
+
+                return result; // Running
+            }
+
             // Job was cancelled via database status change
             result.Status = JobStatus.Cancelled;
             result.FinishedDateTime = DateTime.UtcNow;
