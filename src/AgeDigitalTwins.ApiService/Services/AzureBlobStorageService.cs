@@ -2,6 +2,7 @@ using Azure.Identity;
 using Azure.Storage.Blobs;
 using Azure.Storage.Blobs.Models;
 using Azure.Storage.Blobs.Specialized;
+using AgeDigitalTwins.Storage;
 
 namespace AgeDigitalTwins.ApiService.Services;
 
@@ -64,6 +65,10 @@ public class AzureBlobStorageService(ILogger<AzureBlobStorageService> logger) : 
 
             // Always use AppendBlobClient for consistency - blob type cannot be changed once created
             var appendBlobClient = CreateAppendBlobClient(blobUri);
+            var createOptions = new AppendBlobCreateOptions
+            {
+                HttpHeaders = new BlobHttpHeaders { ContentType = "application/x-ndjson" },
+            };
 
             // Check if blob exists
             var exists = await appendBlobClient.ExistsAsync();
@@ -92,31 +97,39 @@ public class AzureBlobStorageService(ILogger<AzureBlobStorageService> logger) : 
                 else
                 {
                     _logger.LogDebug("Existing AppendBlob found, will overwrite it");
+                    // Create replaces the blob and truncates it to zero length.
+                    await appendBlobClient.CreateAsync(createOptions);
                 }
             }
             else
             {
                 _logger.LogDebug("AppendBlob does not exist, creating new one");
                 // Create the append blob with proper content type
-                await appendBlobClient.CreateAsync(
-                    new AppendBlobCreateOptions
-                    {
-                        HttpHeaders = new BlobHttpHeaders { ContentType = "application/x-ndjson" },
-                    }
-                );
+                await appendBlobClient.CreateAsync(createOptions);
             }
 
-            // Use overwrite parameter to control append vs overwrite behavior
-            // overwrite: true = truncate and start fresh
-            // overwrite: false = append to existing content
-            var writeStream = await appendBlobClient.OpenWriteAsync(overwrite: !appendMode);
-
-            _logger.LogInformation(
-                "Successfully created write stream for blob: {BlobUri} (append mode: {AppendMode})",
-                blobUri,
-                appendMode
+            // Append blocks without a position/ETag precondition.
+            //
+            // AppendBlobClient.OpenWriteAsync(overwrite: false) captures the blob's
+            // ETag at open and sends it as If-Match on every AppendBlock. Any block
+            // appended by another writer after that point makes every later append
+            // fail with 412 ConditionNotMet — which is exactly what happened to the
+            // output log of a resumed import in #137. Appending through
+            // BufferedAppendStream leaves the precondition out, so a fresh writer
+            // cannot be poisoned by a stale one; the job lock, not the blob, decides
+            // who is allowed to write.
+            var maxBlockSize = appendBlobClient.AppendBlobMaxAppendBlockBytes;
+            return new BufferedAppendStream(
+                async (block, cancellationToken) =>
+                {
+                    using var content = new MemoryStream(block.ToArray(), writable: false);
+                    await appendBlobClient.AppendBlockAsync(
+                        content,
+                        cancellationToken: cancellationToken
+                    );
+                },
+                maxBlockSize
             );
-            return writeStream;
         }
         catch (Exception ex)
         {

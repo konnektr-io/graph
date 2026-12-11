@@ -126,7 +126,7 @@ the 400/404 family from the table) — the rows below list only the *endpoint-sp
 | `PUT /jobs/imports/{id}` | 409 job id already exists (ids are not upserts, despite `PUT`) · 400 missing `inputBlobUri`/`outputBlobUri`, or the job could not acquire its lock |
 | `GET /jobs/imports/{id}` | 404 unknown job id |
 | `POST /jobs/imports/{id}/cancel` | 400 job not in `Notstarted`/`Running` |
-| `POST /jobs/imports/{id}/resume` | 400 job not `Running`/`Failed`, locked by another instance, or missing blob URIs · **412** ETag precondition from a nested write (rare; see top) · 500 unexpected |
+| `POST /jobs/imports/{id}/resume` | 400 job not `Running`/`Failed`, locked by another instance, or missing blob URIs · 409 the same instance is already executing the job · **412** ETag precondition from a nested write (rare; see top) · 500 unexpected |
 | `DELETE /jobs/imports/{id}` | 404 unknown job id |
 
 ## Import-job failure modes
@@ -136,24 +136,46 @@ leaves behind:
 
 | Failure | Job ends as | Resumable? | Recovery |
 |---|---|---|---|
-| Database connection lost mid-stream | `Running`, no finish time (checkpoint kept) | Yes — background service resumes ≤2 min after the lock frees/expires | Nothing; or `POST …/resume` once the lock is free |
-| Pod/API restart | `Running` (lock lease expires after 5 min) | Yes, same as above | Nothing; wait for lease expiry |
+| Database connection lost mid-stream | `Running`, no finish time (checkpoint kept) | Yes — background service resumes ≤2 min after the lease frees/expires | Nothing; or `POST …/resume` once the lock is free |
+| Pod/API restart | `Running` (lease expires 5 min after the last heartbeat) | Yes, same as above | Nothing; wait for lease expiry |
+| Run lost its lock (lease expired or taken over) | `Running`, error `JobLockLostException`, checkpoint kept | Yes | Nothing — the fenced run stops writing and the lock holder resumes it |
 | Bad input line (invalid JSON, invalid twin/model) | Counts as an error item; job continues | n/a | Fix the line in the input blob, then resume — or accept `PartiallySucceeded` |
 | Bad header (`fileVersion` ≠ `1.0.0`, empty stream, first section not `Header`) | `Failed` immediately (fatal) | Yes, after fixing the input blob | Fix header, `POST …/resume` |
 | Input/output blob unreachable, expired SAS, wrong permissions | `Failed` (before start) or error in output log | Yes, after fixing the URI/permissions | Re-`PUT` is *not* an option (409) — fix access, then resume |
 | Output blob exists as a non-append blob (e.g. a BlockBlob) | `Failed` with "Blob must be an AppendBlob" | Yes, after replacing the output blob | Point output at a fresh/append blob |
-| Another instance holds the lock | Resume rejected: 400 "locked by another instance" | Wait | The holder is processing it (or dead ≤5 min); retry after the lease expires |
-| Concurrent append to the same output blob | Azure provider 412 (`ConditionNotMet`) in the output log | Yes | Ensure a single writer per job; never resume from two pods |
+| Another instance holds the lock | Resume rejected: 400 "locked by another instance" | Wait | The holder is processing it (or dead); retry after 5 min without a heartbeat |
+| Two writers on one output blob | Cannot happen through the API: the resumed writer appends without a position precondition, and the stale writer is fenced by the lock and stops | n/a | Nothing |
 
 Two consequences worth internalising:
 
 - **Resume continues the output log; it does not restart it.** Manual `POST …/resume`
   appends to the existing output blob (S3/GCS: the object is re-uploaded whole on dispose;
-  Azure: append blob). A job resumed twice from different instances interleaves two logs.
+  Azure: append block at the current end).
 - **A `Failed` job whose lock is free can be resumed manually.** Resumption acquires the
   job lock on demand (free or expired lease) and releases it when done. Before this was
   fixed, manual resume always failed with *"not locked by this instance"* and only the
   background service could resume — if you still see that message you are on an older build.
+
+## The job lock is a lease, not a flag
+
+A job holds a 5-minute lease that the running replica renews every 30 seconds. Renewal
+moves `lock_acquired_at` forward, so a healthy run never becomes resumable, however long
+it takes; only a run that stops heartbeating for 5 minutes is considered abandoned.
+(Earlier builds refreshed only `lock_heartbeat_at`, which no lease decision read, so any
+import longer than 5 minutes looked abandoned and could be taken over mid-write — the
+source of the 412-on-resume reports.)
+
+Two hard rules follow from that:
+
+- **A run that cannot renew its lease stops writing.** It is *fenced*: the job stays
+  `Running` with a `JobLockLostException` error and its checkpoint, and the instance that
+  owns the lock resumes it. That is why a job can read `Running` with an error object.
+- **Every release is logged with a reason**, and every status note the background service
+  writes is conditional: it never overwrites a status the run already recorded. A job
+  whose row says `failed` is therefore not secretly still running.
+
+Within one process, a second execution of the same job is refused outright (`409` on
+manual resume) — the replica's own resumption service skips jobs it is already executing.
 
 ## See also
 

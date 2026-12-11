@@ -664,11 +664,19 @@ public class JobService
     }
 
     /// <summary>
-    /// Renews the heartbeat for the job lock to extend the lease.
+    /// Renews the lease of the job lock held by this instance.
     /// </summary>
+    /// <remarks>
+    /// The lease is measured from <c>lock_acquired_at</c>: acquisition, resumption
+    /// and expiry all compare <c>lock_acquired_at + lock_lease_duration</c> against
+    /// the clock. Renewal therefore has to move <c>lock_acquired_at</c> forward —
+    /// updating only <c>lock_heartbeat_at</c> would leave the job resumable (and its
+    /// output blob writable by a second instance) 5 minutes after it started, however
+    /// healthy the run is. That is the #137 regression this method now pins.
+    /// </remarks>
     /// <param name="jobId">The job identifier.</param>
     /// <param name="cancellationToken">The cancellation token.</param>
-    /// <returns>True if the heartbeat was renewed successfully; otherwise false.</returns>
+    /// <returns>True if the lease was renewed; false when this instance no longer owns the lock.</returns>
     public async Task<bool> RenewJobLockHeartbeatAsync(
         string jobId,
         CancellationToken cancellationToken = default
@@ -682,7 +690,8 @@ public class JobService
         var sql =
             $@"
             UPDATE {_schemaName}.jobs
-            SET lock_heartbeat_at = @lockHeartbeatAt,
+            SET lock_acquired_at = @lockAcquiredAt,
+                lock_heartbeat_at = @lockHeartbeatAt,
                 updated_at = @updatedAt
             WHERE id = @jobId
             AND lock_acquired_by = @lockAcquiredBy
@@ -695,6 +704,7 @@ public class JobService
         await using var command = new NpgsqlCommand(sql, connection);
 
         command.Parameters.AddWithValue("@jobId", jobId);
+        command.Parameters.AddWithValue("@lockAcquiredAt", now);
         command.Parameters.AddWithValue("@lockHeartbeatAt", now);
         command.Parameters.AddWithValue("@updatedAt", now);
         command.Parameters.AddWithValue("@lockAcquiredBy", _instanceId);
@@ -706,7 +716,7 @@ public class JobService
         if (heartbeatRenewed)
         {
             _logger?.LogDebug(
-                "Renewed heartbeat for job {JobId} by instance {InstanceId}",
+                "Renewed lease for job {JobId} by instance {InstanceId}",
                 jobId,
                 _instanceId
             );
@@ -714,7 +724,7 @@ public class JobService
         else
         {
             _logger?.LogWarning(
-                "Failed to renew heartbeat for job {JobId} by instance {InstanceId} - lock may have expired",
+                "Lost the lock for job {JobId}: instance {InstanceId} no longer owns an unexpired lease",
                 jobId,
                 _instanceId
             );
@@ -726,12 +736,20 @@ public class JobService
     /// <summary>
     /// Releases the distributed lock for the specified job.
     /// </summary>
+    /// <remarks>
+    /// A running job must never drop its lock without a stated reason: an unexplained
+    /// release is indistinguishable from a crashed holder and invites a second instance
+    /// to resume the job underneath the live run (#137). Callers therefore pass a short
+    /// <paramref name="reason"/>, which is logged with the release.
+    /// </remarks>
     /// <param name="jobId">The job identifier.</param>
     /// <param name="cancellationToken">The cancellation token.</param>
+    /// <param name="reason">Why the lock is being released; recorded in the API log.</param>
     /// <returns>True if the lock was released successfully; otherwise false.</returns>
     public async Task<bool> ReleaseJobLockAsync(
         string jobId,
-        CancellationToken cancellationToken = default
+        CancellationToken cancellationToken = default,
+        string? reason = null
     )
     {
         if (string.IsNullOrEmpty(jobId))
@@ -762,18 +780,23 @@ public class JobService
 
         if (lockReleased)
         {
-            _logger?.LogDebug(
-                "Released lock for job {JobId} by instance {InstanceId}",
+            _logger?.LogInformation(
+                "Released lock for job {JobId} by instance {InstanceId}: {Reason}",
                 jobId,
-                _instanceId
+                _instanceId,
+                reason ?? "no reason given"
             );
         }
         else
         {
+            // Not an error: the lease may already have expired and been taken over,
+            // which is exactly the fencing case. It must still be visible.
             _logger?.LogWarning(
-                "Failed to release lock for job {JobId} by instance {InstanceId}",
+                "Did not release a lock for job {JobId}: instance {InstanceId} does not own it "
+                    + "(already expired or taken over). Reason: {Reason}",
                 jobId,
-                _instanceId
+                _instanceId,
+                reason ?? "no reason given"
             );
         }
 

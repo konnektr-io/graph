@@ -89,6 +89,19 @@ public class JobResumptionService(
                                 continue;
                             }
 
+                            // Skip jobs this replica is already executing. The lease is
+                            // process-wide and covers a whole process, so an expired
+                            // lease alone would otherwise let this service "take over"
+                            // a job the same replica is still running (#137).
+                            if (_client.IsJobExecutingLocally(job.Id))
+                            {
+                                _logger.LogDebug(
+                                    "Job {JobId} is already executing on this instance, skipping",
+                                    job.Id
+                                );
+                                continue;
+                            }
+
                             // Try to acquire lock for this job first
                             var lockAcquired = await _client.JobService.TryAcquireJobLockAsync(
                                 job.Id,
@@ -125,10 +138,29 @@ public class JobResumptionService(
                                     stoppingToken
                                 );
 
+                                // The resumed run records its own final status; the
+                                // service owns the lock it pre-acquired, so hand it back
+                                // with a stated reason instead of leaving it to expire.
+                                await _client.JobService.ReleaseJobLockAsync(
+                                    job.Id,
+                                    CancellationToken.None,
+                                    reason: $"resumed run finished with status {result.Status}"
+                                );
+
                                 _logger.LogInformation(
                                     "Successfully resumed job {JobId} with status {Status}",
                                     job.Id,
                                     result.Status
+                                );
+                            }
+                            catch (AgeDigitalTwins.Exceptions.JobAlreadyRunningException)
+                            {
+                                // Another caller in this process started the job between
+                                // the check above and the lock acquisition. Not a fault:
+                                // leave it alone (and keep the lock, the owner uses it).
+                                _logger.LogInformation(
+                                    "Job {JobId} started executing on this instance while resumption was being prepared; skipping",
+                                    job.Id
                                 );
                             }
                             catch (Exception ex)
@@ -139,33 +171,76 @@ public class JobResumptionService(
                                     job.Id,
                                     ex.Message
                                 );
+
+                                // Only overwrite a status the run did not get to write.
+                                // A run that already recorded Succeeded/PartiallySucceeded
+                                // (or Failed itself) must not be relabelled here: that is
+                                // how #137 ended with a row reading `failed` while the run
+                                // went on to succeed.
+                                JobStatus? currentStatus = null;
                                 try
                                 {
-                                    await _client.JobService.UpdateJobStatusAsync(
-                                        job.Id,
-                                        JobStatus.Failed,
-                                        errorData: new JobError
-                                        {
-                                            Code = ex.GetType().Name,
-                                            Message = "Job could not be resumed",
-                                            Details = new Dictionary<string, object>
-                                            {
-                                                { "message", ex.Message },
-                                                { "stackTrace", ex.StackTrace ?? string.Empty },
-                                                { "timestamp", DateTime.UtcNow.ToString("o") },
-                                                { "fatal", true },
-                                            },
-                                        },
-                                        cancellationToken: stoppingToken
-                                    );
+                                    currentStatus = (
+                                        await _client.GetImportJobAsync(job.Id)
+                                    )?.Status;
                                 }
-                                catch (Exception updateEx)
+                                catch (Exception readEx)
                                 {
                                     _logger.LogWarning(
-                                        updateEx,
-                                        "Failed to update status to Failed for job {JobId}: {Error}",
+                                        readEx,
+                                        "Could not re-read job {JobId} before marking it failed",
+                                        job.Id
+                                    );
+                                }
+
+                                if (
+                                    currentStatus == JobStatus.Running
+                                    || currentStatus == JobStatus.Notstarted
+                                    || currentStatus == null
+                                )
+                                {
+                                    try
+                                    {
+                                        await _client.JobService.UpdateJobStatusAsync(
+                                            job.Id,
+                                            JobStatus.Failed,
+                                            errorData: new JobError
+                                            {
+                                                Code = ex.GetType().Name,
+                                                Message = "Job could not be resumed",
+                                                Details = new Dictionary<string, object>
+                                                {
+                                                    { "message", ex.Message },
+                                                    {
+                                                        "stackTrace",
+                                                        ex.StackTrace ?? string.Empty
+                                                    },
+                                                    {
+                                                        "timestamp",
+                                                        DateTime.UtcNow.ToString("o")
+                                                    },
+                                                    { "fatal", true },
+                                                },
+                                            },
+                                            cancellationToken: stoppingToken
+                                        );
+                                    }
+                                    catch (Exception updateEx)
+                                    {
+                                        _logger.LogWarning(
+                                            updateEx,
+                                            "Failed to update status to Failed for job {JobId}: {Error}",
+                                            job.Id,
+                                            updateEx.Message
+                                        );
+                                    }
+                                }
+                                else
+                                {
+                                    _logger.LogInformation(
+                                        "Job {JobId} already recorded status {Status}; not overwriting it with Failed",
                                         job.Id,
-                                        updateEx.Message
+                                        currentStatus
                                     );
                                 }
 
@@ -174,11 +249,8 @@ public class JobResumptionService(
                                 {
                                     await _client.JobService.ReleaseJobLockAsync(
                                         job.Id,
-                                        stoppingToken
-                                    );
-                                    _logger.LogDebug(
-                                        "Released lock for failed job {JobId}",
-                                        job.Id
+                                        CancellationToken.None,
+                                        reason: $"resume aborted: {ex.GetType().Name}"
                                     );
                                 }
                                 catch (Exception lockEx)

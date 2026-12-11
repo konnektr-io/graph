@@ -134,6 +134,13 @@ public partial class AgeDigitalTwinsClient
             throw new InvalidOperationException($"Job with ID '{jobId}' already exists.");
         }
 
+        // Re-entrancy guard: a stale/expired lease must not let this process start a
+        // second execution of a job it is still running (see JobExecutionRegistry).
+        if (_jobExecutions.IsRunning(jobId))
+        {
+            throw new AgeDigitalTwins.Exceptions.JobAlreadyRunningException(jobId);
+        }
+
         // Create new job record
         var jobRecord = await JobService.CreateJobAsync(
             jobId,
@@ -153,6 +160,19 @@ public partial class AgeDigitalTwinsClient
                 $"Failed to acquire lock for job {jobId}. Job may already be running on another instance."
             );
         }
+
+        if (!_jobExecutions.TryBegin(jobId))
+        {
+            // Lost a same-process race between the check above and the lock acquisition.
+            await JobService.ReleaseJobLockAsync(
+                jobId,
+                CancellationToken.None,
+                reason: "import not started: already executing on this instance"
+            );
+            throw new AgeDigitalTwins.Exceptions.JobAlreadyRunningException(jobId);
+        }
+
+        var backgroundStarted = false;
 
         try
         {
@@ -298,14 +318,21 @@ public partial class AgeDigitalTwinsClient
                         }
                         finally
                         {
-                            // Always release the lock when done
-                            await JobService.ReleaseJobLockAsync(jobId, cancellationToken);
+                            // Always release the lock when done — with a stated reason,
+                            // so a release never looks like an unexplained loss (#137).
+                            _jobExecutions.End(jobId);
+                            await JobService.ReleaseJobLockAsync(
+                                jobId,
+                                CancellationToken.None,
+                                reason: "background import execution finished"
+                            );
                         }
                     },
                     cancellationToken
                 );
 
                 // Return the job record immediately for background execution
+                backgroundStarted = true;
                 return jobRecord;
             }
             else
@@ -419,7 +446,23 @@ public partial class AgeDigitalTwinsClient
             // For background execution, the lock is released in the background task
             if (!executeInBackground)
             {
-                await JobService.ReleaseJobLockAsync(jobId, cancellationToken);
+                _jobExecutions.End(jobId);
+                await JobService.ReleaseJobLockAsync(
+                    jobId,
+                    cancellationToken,
+                    reason: "synchronous import execution finished"
+                );
+            }
+            else if (!backgroundStarted)
+            {
+                // The background task never ran (e.g. loading its checkpoint threw), so
+                // nothing else will hand the lock back. Do it here, with the reason.
+                _jobExecutions.End(jobId);
+                await JobService.ReleaseJobLockAsync(
+                    jobId,
+                    CancellationToken.None,
+                    reason: "background import failed before it started"
+                );
             }
         }
     }
@@ -566,6 +609,16 @@ public partial class AgeDigitalTwinsClient
             throw new InvalidOperationException($"Failed to acquire lock for job {jobId}");
         }
 
+        if (!_jobExecutions.TryBegin(jobId))
+        {
+            await JobService.ReleaseJobLockAsync(
+                jobId,
+                CancellationToken.None,
+                reason: "delete not started: already executing on this instance"
+            );
+            throw new AgeDigitalTwins.Exceptions.JobAlreadyRunningException(jobId);
+        }
+
         try
         {
             // Execute the delete job
@@ -579,7 +632,12 @@ public partial class AgeDigitalTwinsClient
         }
         finally
         {
-            await JobService.ReleaseJobLockAsync(jobId, cancellationToken);
+            _jobExecutions.End(jobId);
+            await JobService.ReleaseJobLockAsync(
+                jobId,
+                cancellationToken,
+                reason: "delete job execution finished"
+            );
         }
     }
 
@@ -732,6 +790,18 @@ public partial class AgeDigitalTwinsClient
     }
 
     /// <summary>
+    /// Returns true when this process is currently executing the specified job.
+    /// </summary>
+    /// <remarks>
+    /// This is the local half of the re-entrancy guard: the distributed lock answers
+    /// "is anybody running it", this answers "are *we* running it". The background
+    /// resumption service uses it to skip jobs its own replica is executing.
+    /// </remarks>
+    /// <param name="jobId">The job identifier.</param>
+    /// <returns>True if this process is executing the job; otherwise false.</returns>
+    public bool IsJobExecutingLocally(string jobId) => _jobExecutions.IsRunning(jobId);
+
+    /// <summary>
     /// Checks if a job is currently locked by another instance.
     /// </summary>
     /// <param name="jobId">The job identifier.</param>
@@ -826,6 +896,15 @@ public partial class AgeDigitalTwinsClient
         if (outputStream == null)
             throw new ArgumentNullException(nameof(outputStream));
 
+        // Re-entrancy guard (#137). The distributed lock is process-wide, so an expired
+        // lease lets this replica's own resumption service try to resume a job this
+        // replica is still executing — two writers on one checkpoint and one output log.
+        // Refuse before touching the lock; the caller skips the job instead.
+        if (!_jobExecutions.TryBegin(jobId))
+        {
+            throw new AgeDigitalTwins.Exceptions.JobAlreadyRunningException(jobId);
+        }
+
         // Ownership check + acquire-on-demand (#135).
         //
         // The previous guard required a lock owned by this instance
@@ -842,24 +921,25 @@ public partial class AgeDigitalTwinsClient
         // implements exactly that predicate (free or expired lease), and throws
         // InvalidOperationException when the job record does not exist.
         var lockAcquiredHere = false;
-        if (!await JobService.IsJobLockedByCurrentInstanceAsync(jobId, cancellationToken))
-        {
-            var acquired = await JobService.TryAcquireJobLockAsync(
-                jobId,
-                cancellationToken: cancellationToken
-            );
-            if (!acquired)
-            {
-                throw new InvalidOperationException(
-                    $"Job {jobId} is locked by another instance and cannot be resumed here."
-                );
-            }
-
-            lockAcquiredHere = true;
-        }
 
         try
         {
+            if (!await JobService.IsJobLockedByCurrentInstanceAsync(jobId, cancellationToken))
+            {
+                var acquired = await JobService.TryAcquireJobLockAsync(
+                    jobId,
+                    cancellationToken: cancellationToken
+                );
+                if (!acquired)
+                {
+                    throw new InvalidOperationException(
+                        $"Job {jobId} is locked by another instance and cannot be resumed here."
+                    );
+                }
+
+                lockAcquiredHere = true;
+            }
+
             // Load checkpoint for this job - if none exists, start from the beginning
             var checkpoint = await JobService.LoadCheckpointAsync(jobId, cancellationToken);
             if (checkpoint == null)
@@ -887,7 +967,6 @@ public partial class AgeDigitalTwinsClient
             );
 
             // Update job record with final result
-            // Update job record with final result
             await JobService.UpdateJobStatusAsync(
                 jobId,
                 result.Status,
@@ -908,11 +987,17 @@ public partial class AgeDigitalTwinsClient
         }
         finally
         {
+            _jobExecutions.End(jobId);
+
             // Only release a lock acquired by this call. A pre-acquired lock
             // (background resumption service) stays with its owner.
             if (lockAcquiredHere)
             {
-                await JobService.ReleaseJobLockAsync(jobId, CancellationToken.None);
+                await JobService.ReleaseJobLockAsync(
+                    jobId,
+                    CancellationToken.None,
+                    reason: "resume execution finished"
+                );
             }
         }
     }
