@@ -9,6 +9,8 @@ namespace AgeDigitalTwins.Events.Core.Events;
 
 public static class CloudEventFactory
 {
+    public const string DefaultTelemetryEventType = "Konnektr.IoT.Telemetry";
+
     // Default CloudEvent type mappings for EventNotification
     public static readonly Dictionary<SinkEventType, string> DefaultEventNotificationTypeMapping =
         new()
@@ -19,16 +21,19 @@ public static class CloudEventFactory
             { SinkEventType.RelationshipCreate, "Konnektr.Graph.Relationship.Create" },
             { SinkEventType.RelationshipUpdate, "Konnektr.Graph.Relationship.Update" },
             { SinkEventType.RelationshipDelete, "Konnektr.Graph.Relationship.Delete" },
-            { SinkEventType.Telemetry, "Konnektr.IoT.Telemetry" },
+            { SinkEventType.Telemetry, DefaultTelemetryEventType },
         };
 
-    // Default CloudEvent type mappings for DataHistory
+    // Default CloudEvent type mappings for DataHistory. Telemetry is included so the
+    // history sinks recognise a Telemetry route; it is still routed only when that route
+    // is configured.
     public static readonly Dictionary<SinkEventType, string> DefaultDataHistoryTypeMapping =
         new()
         {
             { SinkEventType.PropertyEvent, "Konnektr.Graph.Property.Event" },
             { SinkEventType.TwinLifecycle, "Konnektr.Graph.Twin.Lifecycle" },
             { SinkEventType.RelationshipLifecycle, "Konnektr.Graph.Relationship.Lifecycle" },
+            { SinkEventType.Telemetry, DefaultTelemetryEventType },
         };
 
     #region EventNotification
@@ -1003,7 +1008,7 @@ public static class CloudEventFactory
             typeMapping
             ?? new Dictionary<SinkEventType, string>
             {
-                { SinkEventType.Telemetry, "Konnektr.IoT.Telemetry" },
+                { SinkEventType.Telemetry, DefaultTelemetryEventType },
             };
 
         if (eventData.EventType != EventType.Telemetry)
@@ -1062,7 +1067,7 @@ public static class CloudEventFactory
         // Create CloudEvent for telemetry
         var cloudEvent = new CloudEvent
         {
-            Type = mapping.GetValueOrDefault(SinkEventType.Telemetry, "Konnektr.IoT.Telemetry"),
+            Type = mapping.GetValueOrDefault(SinkEventType.Telemetry, DefaultTelemetryEventType),
             Source = source,
             Id = messageId,
             Time = eventData.Timestamp,

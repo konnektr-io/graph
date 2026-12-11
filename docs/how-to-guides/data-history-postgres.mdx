@@ -9,7 +9,11 @@ Complete guide to archiving digital twin history in PostgreSQL or TimescaleDB fo
 
 This guide shows you how to use [Event Routing](../concepts/event-routing) with the `Postgres` event sink to keep a complete, queryable history of your digital twin graph inside PostgreSQL.
 
-Once configured, every change to your graph — property updates, twin lifecycle events, relationship changes — is appended to three history tables. The sink uses the same **DataHistory** event format as the [Azure Data Explorer guide](./data-history-kusto), but with PostgreSQL-appropriate defaults:
+Once configured, every change to your graph — property updates, twin lifecycle events,
+relationship changes — is appended to three history tables. Telemetry is archived in a fourth
+table when a separate `Telemetry` route targets the sink. The sink uses the same **DataHistory**
+event format as the [Azure Data Explorer guide](./data-history-kusto), but with
+PostgreSQL-appropriate defaults:
 
 - **snake_case** table and column names (`adt_property_events`, `time_stamp`, …)
 - Native PostgreSQL types (`timestamptz`, `text`, `jsonb`)
@@ -20,6 +24,7 @@ The sink works against **plain PostgreSQL** and against **TimescaleDB**. If the 
 ### What You'll Learn
 
 - Configure Data History routing to PostgreSQL or TimescaleDB
+- Archive telemetry readings in a dedicated table
 - Understand the table schema and column types
 - Run temporal SQL queries to reconstruct historical state
 - Use TimescaleDB features for compression, retention, and rollups
@@ -104,6 +109,17 @@ Route the events you want archived with the `DataHistory` format to the sink:
 
 In Helm values the same entry goes under `events.config.eventRoutes`, with `sinkName: PostgresDataHistory` and `eventFormat: DataHistory`.
 
+Telemetry needs its **own** route — a `DataHistory` route does not include it:
+
+```json
+{
+  "EventRoutes": [
+    { "SinkName": "PostgresDataHistory", "EventFormat": "DataHistory" },
+    { "SinkName": "PostgresDataHistory", "EventFormat": "Telemetry" }
+  ]
+}
+```
+
 You can route the same source events to other sinks too — for example Kafka for real-time consumers and PostgreSQL for the archive.
 
 ### Step 4: Verify the Tables
@@ -123,6 +139,7 @@ You should see:
 | `adt_property_events` | Twin and relationship property changes |
 | `adt_twin_lifecycle_events` | Twin create/delete |
 | `adt_relationship_lifecycle_events` | Relationship create/delete |
+| `adt_telemetry_events` | Telemetry messages (created on the first telemetry event) |
 
 ## Configuration Reference
 
@@ -136,6 +153,7 @@ Configured under `EventSinks:Postgres` as an array (one entry per sink).
 | `PropertyEventsTable` | No | `adt_property_events` | Property change table name |
 | `TwinLifeCycleEventsTable` | No | `adt_twin_lifecycle_events` | Twin lifecycle table name |
 | `RelationshipLifeCycleEventsTable` | No | `adt_relationship_lifecycle_events` | Relationship lifecycle table name |
+| `TelemetryEventsTable` | No | `adt_telemetry_events` | Telemetry table name (created lazily on the first telemetry event) |
 | `TrackLastUpdatedBy` | No | inherits `Parameters:TrackLastUpdatedBy` | Adds an `updated_by` column to every history table |
 | `EventTypeMappings` | No | DataHistory defaults | Maps `SinkEventType` to custom CloudEvent types |
 
@@ -221,12 +239,56 @@ Stores relationship creation and deletion.
 | `target` | text | Target twin ID |
 | `updated_by` | text | Only when `TrackLastUpdatedBy` is enabled |
 
+### adt_telemetry_events
+
+One row per telemetry message, written only when a `Telemetry` route targets the sink. The
+table is created on the first such event, so deployments that archive only property history keep
+their three original tables. The payload is stored verbatim in `jsonb`; it is not split into
+one row per key, because telemetry keys are not stable across senders.
+
+| Column | Type | Description |
+|--------|------|-------------|
+| `time_stamp` | timestamptz | Publish time (CloudEvent `time`) |
+| `source_time_stamp` | timestamptz | Payload `timestamp`, when present |
+| `service_id` | text | Graph instance URI |
+| `id` | text | Twin ID (the parent twin for component telemetry) |
+| `component_name` | text | Component name, `NULL` for twin-level telemetry |
+| `message_id` | text | Caller's `messageId`, or the generated CloudEvent id |
+| `model_id` | text | DTDL model ID (DTMI), when carried by the event |
+| `payload` | jsonb | Telemetry payload as published |
+
+Read a scalar with `->>` and nest with `#>>`:
+
+```sql
+SELECT time_stamp, id, component_name,
+       payload->>'temperature' AS temperature,
+       payload #>> '{location,latitude}' AS latitude
+FROM adt_telemetry_events
+WHERE id = 'sensor-temp-01'
+  AND time_stamp > now() - interval '1 hour'
+ORDER BY time_stamp DESC;
+```
+
+A replayed delivery with the same `message_id` and `time_stamp` does not create a second row.
+The uniqueness index includes `time_stamp` because TimescaleDB requires the partitioning column
+in a unique index.
+
+Telemetry volume dwarfs property history. On TimescaleDB, set a retention policy on this table
+rather than shipping one by default:
+
+```sql
+SELECT add_retention_policy('adt_telemetry_events', INTERVAL '30 days');
+```
+
 ### Indexes
 
 Each table gets two indexes, created with the table:
 
 - `ix_<table>_time_stamp` on `time_stamp` (time-range scans)
 - `ix_<table>_<entity column>` — `id`, `twin_id` or `relationship_id` (history per entity)
+
+`adt_telemetry_events` additionally gets
+`ux_adt_telemetry_events_message_id` on `(message_id, time_stamp)` for replay-safe writes.
 
 ## Temporal Queries
 

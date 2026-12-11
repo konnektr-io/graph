@@ -11,6 +11,7 @@ public class PostgresEventSinkTests
         bool trackLastUpdatedBy = false,
         string? schema = null,
         string? propertyEventsTable = null,
+        string? telemetryEventsTable = null,
         Dictionary<SinkEventType, string>? eventTypeMappings = null
     ) =>
         new()
@@ -19,6 +20,7 @@ public class PostgresEventSinkTests
             ConnectionString = "Host=localhost;Port=5432;Database=history;Username=app;Password=app",
             Schema = schema,
             PropertyEventsTable = propertyEventsTable,
+            TelemetryEventsTable = telemetryEventsTable,
             TrackLastUpdatedBy = trackLastUpdatedBy,
             EventTypeMappings = eventTypeMappings,
         };
@@ -49,7 +51,7 @@ public class PostgresEventSinkTests
     {
         var tables = PostgresEventSink.BuildTableDefinitions(CreateOptions());
 
-        Assert.Equal(3, tables.Count);
+        Assert.Equal(4, tables.Count);
         Assert.Equal(
             "adt_property_events",
             tables[CloudEventFactory_PropertyEventType].Table
@@ -62,6 +64,8 @@ public class PostgresEventSinkTests
             "adt_relationship_lifecycle_events",
             tables[CloudEventFactory_RelationshipLifecycleType].Table
         );
+        Assert.Equal("adt_telemetry_events", tables[CloudEventFactory_TelemetryType].Table);
+        Assert.True(tables[CloudEventFactory_TelemetryType].IsTelemetry);
         Assert.All(tables.Values, t => Assert.Equal("public", t.Schema));
     }
 
@@ -307,8 +311,99 @@ public class PostgresEventSinkTests
         Assert.Null(PostgresEventSink.ParseTimestamp(JsonValue.Create("not a timestamp")));
     }
 
+    [Fact]
+    public void BuildTableDefinitions_WithCustomTelemetryTable_UsesConfiguredName()
+    {
+        var tables = PostgresEventSink.BuildTableDefinitions(
+            CreateOptions(telemetryEventsTable: "sensor_readings")
+        );
+
+        Assert.Equal("sensor_readings", tables[CloudEventFactory_TelemetryType].Table);
+    }
+
+    [Fact]
+    public void BuildTableDefinitions_WithInvalidTelemetryTable_Throws()
+    {
+        Assert.Throws<ArgumentException>(() =>
+            PostgresEventSink.BuildTableDefinitions(
+                CreateOptions(telemetryEventsTable: "telemetry; DROP TABLE twins")
+            )
+        );
+    }
+
+    [Fact]
+    public void BuildTableDefinitions_WithCustomEventTypeMappings_StillRecognizesTelemetry()
+    {
+        var tables = PostgresEventSink.BuildTableDefinitions(
+            CreateOptions(
+                eventTypeMappings: new Dictionary<SinkEventType, string>
+                {
+                    [SinkEventType.PropertyEvent] = "custom.property.event",
+                }
+            )
+        );
+
+        Assert.True(tables.ContainsKey(CloudEventFactory_TelemetryType));
+        Assert.True(tables[CloudEventFactory_TelemetryType].IsTelemetry);
+    }
+
+    [Fact]
+    public void BuildTelemetryEventColumns_AreSnakeCaseWithJsonbPayload()
+    {
+        var columns = PostgresEventSink.BuildTelemetryEventColumns();
+
+        Assert.Equal(
+            [
+                "time_stamp",
+                "source_time_stamp",
+                "service_id",
+                "id",
+                "component_name",
+                "message_id",
+                "model_id",
+                "payload",
+            ],
+            columns.Select(c => c.Name)
+        );
+        Assert.Equal(PostgresColumnType.Jsonb, columns.Single(c => c.Name == "payload").Type);
+        Assert.DoesNotContain(columns, c => c.Name == "updated_by");
+    }
+
+    [Fact]
+    public void BuildCreateTableSql_TelemetryUsesPostgresTypes()
+    {
+        var table = PostgresEventSink.BuildTableDefinitions(CreateOptions())[
+            CloudEventFactory_TelemetryType
+        ];
+
+        var sql = PostgresEventSink.BuildCreateTableSql(table);
+
+        Assert.Contains("CREATE TABLE IF NOT EXISTS \"public\".\"adt_telemetry_events\"", sql);
+        Assert.Contains("\"time_stamp\" timestamptz NOT NULL", sql);
+        Assert.Contains("\"payload\" jsonb", sql);
+        Assert.DoesNotContain("updated_by", sql);
+    }
+
+    [Fact]
+    public void BuildIndexSql_TelemetryAddsUniqueMessageIdIndexIncludingTimeStamp()
+    {
+        var table = PostgresEventSink.BuildTableDefinitions(CreateOptions())[
+            CloudEventFactory_TelemetryType
+        ];
+
+        var sql = PostgresEventSink.BuildIndexSql(table);
+
+        Assert.Equal(3, sql.Count);
+        Assert.Contains(
+            "CREATE UNIQUE INDEX IF NOT EXISTS \"ux_adt_telemetry_events_message_id\" "
+                + "ON \"public\".\"adt_telemetry_events\" (\"message_id\", \"time_stamp\");",
+            sql
+        );
+    }
+
     private const string CloudEventFactory_PropertyEventType = "Konnektr.Graph.Property.Event";
     private const string CloudEventFactory_TwinLifecycleType = "Konnektr.Graph.Twin.Lifecycle";
     private const string CloudEventFactory_RelationshipLifecycleType =
         "Konnektr.Graph.Relationship.Lifecycle";
+    private const string CloudEventFactory_TelemetryType = "Konnektr.IoT.Telemetry";
 }

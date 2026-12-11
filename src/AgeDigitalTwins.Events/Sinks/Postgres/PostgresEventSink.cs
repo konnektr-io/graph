@@ -38,7 +38,8 @@ internal sealed record PostgresTableDefinition(
     string Schema,
     string Table,
     string EntityColumn,
-    IReadOnlyList<PostgresColumn> Columns
+    IReadOnlyList<PostgresColumn> Columns,
+    bool IsTelemetry = false
 );
 
 /// <summary>
@@ -53,8 +54,10 @@ public class PostgresEventSink : IEventSink, IAsyncDisposable
     internal const string DefaultTwinLifeCycleEventsTable = "adt_twin_lifecycle_events";
     internal const string DefaultRelationshipLifeCycleEventsTable =
         "adt_relationship_lifecycle_events";
+    internal const string DefaultTelemetryEventsTable = "adt_telemetry_events";
 
     internal const string TimeStampColumn = "time_stamp";
+    internal const string MessageIdColumn = "message_id";
 
     private static readonly Regex IdentifierRegex = new(
         "^[A-Za-z_][A-Za-z0-9_]*$",
@@ -66,7 +69,9 @@ public class PostgresEventSink : IEventSink, IAsyncDisposable
     private readonly NpgsqlDataSource _dataSource;
     private readonly Dictionary<string, PostgresTableDefinition> _tables;
     private readonly SemaphoreSlim _initializationLock = new(1, 1);
+    private readonly SemaphoreSlim _telemetryInitializationLock = new(1, 1);
     private bool _initialized;
+    private bool _telemetryInitialized;
     private bool _isHealthy = true;
 
     public PostgresEventSink(PostgresSinkOptions options, ILogger logger)
@@ -142,7 +147,10 @@ public class PostgresEventSink : IEventSink, IAsyncDisposable
                 var rows = new List<JsonObject>();
                 foreach (var cloudEvent in eventGroup)
                 {
-                    if (cloudEvent.Data is JsonObject data)
+                    var data = table.IsTelemetry
+                        ? TelemetryHistoryEvent.CreateBody(cloudEvent)
+                        : cloudEvent.Data as JsonObject;
+                    if (data is not null)
                     {
                         rows.Add(data);
                     }
@@ -160,7 +168,17 @@ public class PostgresEventSink : IEventSink, IAsyncDisposable
                     continue;
                 }
 
-                await CopyAsync(connection, table, rows, cancellationToken);
+                if (table.IsTelemetry)
+                {
+                    // Deferred until a telemetry event actually arrives: deployments that only
+                    // route DataHistory keep their existing three tables (GH #139).
+                    await EnsureTelemetryTableAsync(connection, table, cancellationToken);
+                    await CopyTelemetryAsync(connection, table, rows, cancellationToken);
+                }
+                else
+                {
+                    await CopyAsync(connection, table, rows, cancellationToken);
+                }
 
                 _isHealthy = true;
                 _logger.LogInformation(
@@ -208,31 +226,14 @@ public class PostgresEventSink : IEventSink, IAsyncDisposable
                 cancellationToken
             );
 
-            var tables = _tables.Values.DistinctBy(t => $"{t.Schema}.{t.Table}").ToList();
+            var tables = _tables.Values
+                .Where(t => !t.IsTelemetry)
+                .DistinctBy(t => $"{t.Schema}.{t.Table}")
+                .ToList();
 
             foreach (var table in tables)
             {
-                if (!string.Equals(table.Schema, "public", StringComparison.Ordinal))
-                {
-                    await ExecuteAsync(
-                        connection,
-                        $"CREATE SCHEMA IF NOT EXISTS {QuoteIdentifier(table.Schema)};",
-                        cancellationToken
-                    );
-                }
-
-                await ExecuteAsync(connection, BuildCreateTableSql(table), cancellationToken);
-
-                foreach (var indexSql in BuildIndexSql(table))
-                {
-                    await ExecuteAsync(connection, indexSql, cancellationToken);
-                }
-
-                _logger.LogDebug(
-                    "Ensured data history table {TableName} exists for sink '{SinkName}'",
-                    QualifiedTableName(table),
-                    Name
-                );
+                await CreateTableAndIndexesAsync(connection, table, cancellationToken);
             }
 
             if (await IsTimescaleAvailableAsync(connection, cancellationToken))
@@ -255,6 +256,80 @@ public class PostgresEventSink : IEventSink, IAsyncDisposable
         finally
         {
             _initializationLock.Release();
+        }
+    }
+
+    private async Task CreateTableAndIndexesAsync(
+        NpgsqlConnection connection,
+        PostgresTableDefinition table,
+        CancellationToken cancellationToken
+    )
+    {
+        if (!string.Equals(table.Schema, "public", StringComparison.Ordinal))
+        {
+            await ExecuteAsync(
+                connection,
+                $"CREATE SCHEMA IF NOT EXISTS {QuoteIdentifier(table.Schema)};",
+                cancellationToken
+            );
+        }
+
+        await ExecuteAsync(connection, BuildCreateTableSql(table), cancellationToken);
+
+        foreach (var indexSql in BuildIndexSql(table))
+        {
+            await ExecuteAsync(connection, indexSql, cancellationToken);
+        }
+
+        _logger.LogDebug(
+            "Ensured data history table {TableName} exists for sink '{SinkName}'",
+            QualifiedTableName(table),
+            Name
+        );
+    }
+
+    /// <summary>
+    /// Creates the telemetry table only when the first telemetry event reaches the sink, so
+    /// deployments that never route telemetry keep their original three tables.
+    /// </summary>
+    private async Task EnsureTelemetryTableAsync(
+        NpgsqlConnection connection,
+        PostgresTableDefinition table,
+        CancellationToken cancellationToken
+    )
+    {
+        if (_telemetryInitialized)
+        {
+            return;
+        }
+
+        await _telemetryInitializationLock.WaitAsync(cancellationToken);
+        try
+        {
+            if (_telemetryInitialized)
+            {
+                return;
+            }
+
+            await CreateTableAndIndexesAsync(connection, table, cancellationToken);
+            if (await IsTimescaleAvailableAsync(connection, cancellationToken))
+            {
+                await TryCreateHypertableAsync(connection, table, cancellationToken);
+            }
+            else
+            {
+                _logger.LogDebug(
+                    "Telemetry table {TableName} of sink '{SinkName}' is a plain PostgreSQL table; TimescaleDB is not installed",
+                    QualifiedTableName(table),
+                    Name
+                );
+            }
+
+            _telemetryInitialized = true;
+        }
+        finally
+        {
+            _telemetryInitializationLock.Release();
         }
     }
 
@@ -323,6 +398,58 @@ public class PostgresEventSink : IEventSink, IAsyncDisposable
         }
 
         await writer.CompleteAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// Writes telemetry via a temporary table: binary COPY cannot express ON CONFLICT, so
+    /// rows are staged and then inserted with conflict handling. A replayed delivery of the
+    /// same CloudEvent keeps its id and time, so it cannot double-write.
+    /// </summary>
+    private static async Task CopyTelemetryAsync(
+        NpgsqlConnection connection,
+        PostgresTableDefinition table,
+        List<JsonObject> rows,
+        CancellationToken cancellationToken
+    )
+    {
+        // The connection is opened per batch, so the temp table is private to this batch.
+        var tempTable = QuoteIdentifier($"tmp_{table.Table}");
+        var columns = string.Join(", ", table.Columns.Select(c => QuoteIdentifier(c.Name)));
+
+        await ExecuteAsync(
+            connection,
+            $"CREATE TEMP TABLE {tempTable} (LIKE {QualifiedTableName(table)} INCLUDING DEFAULTS);",
+            cancellationToken
+        );
+
+        await using (
+            var writer = await connection.BeginBinaryImportAsync(
+                $"COPY {tempTable} ({columns}) FROM STDIN (FORMAT BINARY)",
+                cancellationToken
+            )
+        )
+        {
+            foreach (var row in rows)
+            {
+                await writer.StartRowAsync(cancellationToken);
+                foreach (var column in table.Columns)
+                {
+                    await WriteColumnAsync(writer, column, row, cancellationToken);
+                }
+            }
+
+            await writer.CompleteAsync(cancellationToken);
+        }
+
+        // TimescaleDB requires the partitioning column in a unique index, so the conflict
+        // key includes time_stamp (which is stable for a given CloudEvent message id).
+        await ExecuteAsync(
+            connection,
+            $"INSERT INTO {QualifiedTableName(table)} ({columns}) "
+                + $"SELECT {columns} FROM {tempTable} "
+                + $"ON CONFLICT ({QuoteIdentifier(MessageIdColumn)}, {QuoteIdentifier(TimeStampColumn)}) DO NOTHING;",
+            cancellationToken
+        );
     }
 
     private static async Task ExecuteAsync(
@@ -476,6 +603,10 @@ public class PostgresEventSink : IEventSink, IAsyncDisposable
             options.RelationshipLifeCycleEventsTable ?? DefaultRelationshipLifeCycleEventsTable,
             "RelationshipLifeCycleEventsTable"
         );
+        var telemetryEventsTable = ValidateIdentifier(
+            options.TelemetryEventsTable ?? DefaultTelemetryEventsTable,
+            "TelemetryEventsTable"
+        );
 
         var bySinkEventType = new Dictionary<SinkEventType, PostgresTableDefinition>
         {
@@ -500,10 +631,19 @@ public class PostgresEventSink : IEventSink, IAsyncDisposable
                 "relationship_id",
                 BuildRelationshipLifecycleEventColumns(options.TrackLastUpdatedBy)
             ),
+            [SinkEventType.Telemetry] = new(
+                string.Empty,
+                schema,
+                telemetryEventsTable,
+                TelemetryHistoryEvent.TwinIdPropertyName,
+                BuildTelemetryEventColumns(),
+                IsTelemetry: true
+            ),
         };
 
-        var eventTypeMappings =
-            options.EventTypeMappings ?? CloudEventFactory.DefaultDataHistoryTypeMapping;
+        var eventTypeMappings = TelemetryHistoryEvent.WithTelemetryMapping(
+            options.EventTypeMappings
+        );
 
         var tables = new Dictionary<string, PostgresTableDefinition>();
         foreach (var mapping in eventTypeMappings)
@@ -571,6 +711,22 @@ public class PostgresEventSink : IEventSink, IAsyncDisposable
         return columns;
     }
 
+    internal static List<PostgresColumn> BuildTelemetryEventColumns() =>
+    [
+        new(TimeStampColumn, TelemetryHistoryEvent.TimeStampPropertyName, PostgresColumnType.TimestampTz),
+        new(
+            "source_time_stamp",
+            TelemetryHistoryEvent.SourceTimeStampPropertyName,
+            PostgresColumnType.TimestampTz
+        ),
+        new("service_id", TelemetryHistoryEvent.ServiceIdPropertyName, PostgresColumnType.Text),
+        new("id", TelemetryHistoryEvent.TwinIdPropertyName, PostgresColumnType.Text),
+        new("component_name", TelemetryHistoryEvent.ComponentNamePropertyName, PostgresColumnType.Text),
+        new("message_id", TelemetryHistoryEvent.MessageIdPropertyName, PostgresColumnType.Text),
+        new("model_id", TelemetryHistoryEvent.ModelIdPropertyName, PostgresColumnType.Text),
+        new("payload", TelemetryHistoryEvent.PayloadPropertyName, PostgresColumnType.Jsonb),
+    ];
+
     private static void AddUpdatedBy(List<PostgresColumn> columns, bool trackLastUpdatedBy)
     {
         if (trackLastUpdatedBy)
@@ -613,12 +769,22 @@ public class PostgresEventSink : IEventSink, IAsyncDisposable
     internal static List<string> BuildIndexSql(PostgresTableDefinition table)
     {
         var tableName = table.Table;
-
-        return
-        [
+        var indexes = new List<string>
+        {
             $"CREATE INDEX IF NOT EXISTS {QuoteIdentifier($"ix_{tableName}_{TimeStampColumn}")} ON {QualifiedTableName(table)} ({QuoteIdentifier(TimeStampColumn)});",
             $"CREATE INDEX IF NOT EXISTS {QuoteIdentifier($"ix_{tableName}_{table.EntityColumn}")} ON {QualifiedTableName(table)} ({QuoteIdentifier(table.EntityColumn)});",
-        ];
+        };
+
+        if (table.IsTelemetry)
+        {
+            // TimescaleDB only accepts unique indexes that include the partitioning column.
+            indexes.Add(
+                $"CREATE UNIQUE INDEX IF NOT EXISTS {QuoteIdentifier($"ux_{tableName}_{MessageIdColumn}")} "
+                    + $"ON {QualifiedTableName(table)} ({QuoteIdentifier(MessageIdColumn)}, {QuoteIdentifier(TimeStampColumn)});"
+            );
+        }
+
+        return indexes;
     }
 
     /// <summary>
@@ -669,6 +835,7 @@ public class PostgresEventSink : IEventSink, IAsyncDisposable
     {
         await _dataSource.DisposeAsync();
         _initializationLock.Dispose();
+        _telemetryInitializationLock.Dispose();
         GC.SuppressFinalize(this);
     }
 }

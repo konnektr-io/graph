@@ -69,6 +69,27 @@ public class KustoEventSinkTests
         Assert.DoesNotContain(mappings, m => GetColumnName(m) == "UpdatedBy");
     }
 
+    [Fact]
+    public void BuildTelemetryEventMappings_MapsTelemetryColumns()
+    {
+        var mappings = KustoEventSink.BuildTelemetryEventMappings();
+
+        Assert.Equal(
+            [
+                "TimeStamp",
+                "SourceTimeStamp",
+                "ServiceId",
+                "Id",
+                "ComponentName",
+                "MessageId",
+                "ModelId",
+                "Payload",
+            ],
+            mappings.Select(GetColumnName)
+        );
+        Assert.DoesNotContain(mappings, m => GetColumnName(m) == "UpdatedBy");
+    }
+
     private static string GetColumnName(ColumnMapping mapping)
     {
         return mapping.GetType().GetProperty("Column")?.GetValue(mapping) as string

@@ -200,83 +200,46 @@ public class BmsIntegrationService
 
 ### Configure Event Sinks
 
-Set up event routing to send telemetry to appropriate systems:
+Telemetry is routed with the `Telemetry` **event format**. There is no separate
+`ComponentTelemetry` event type: twin-level and component telemetry share
+`Konnektr.IoT.Telemetry`, and the component name is carried in the CloudEvent subject as
+`<twinId>/components/<componentName>`.
 
-```yaml
-# appsettings.json or configuration
+A route selects the format, not the event type name. The same sink can receive both a
+`DataHistory` route (property/lifecycle changes) and a `Telemetry` route:
+
+```json
 {
-  "Events":
-    {
-      "Config":
-        {
-          "EventSinks":
-            {
-              "kafka":
-                [
-                  {
-                    "name": "TelemetryKafka",
-                    "brokerList": "your-kafka-broker:9092",
-                    "topic": "digitaltwins-telemetry",
-                    "saslMechanism": "PLAIN",
-                    "saslUsername": "your-username",
-                    "saslPassword": "your-password",
-                  },
-                ],
-              "kusto":
-                [
-                  {
-                    "name": "TelemetryAnalytics",
-                    "ingestionUri": "https://ingest-your-cluster.region.kusto.windows.net",
-                    "database": "DigitalTwinsAnalytics",
-                  },
-                ],
-              "mqtt":
-                [
-                  {
-                    "name": "IoTMqtt",
-                    "broker": "your-mqtt-broker",
-                    "port": 1883,
-                    "topic": "digitaltwins/telemetry",
-                    "clientId": "agedt-telemetry",
-                  },
-                ],
-            },
-          "EventRoutes":
-            [
-              { "eventType": "Telemetry", "sink": "TelemetryKafka" },
-              {
-                "eventType": "ComponentTelemetry",
-                "sink": "TelemetryAnalytics",
-              },
-              { "eventType": "Telemetry", "sink": "IoTMqtt" },
-            ],
-        },
-    },
+  "EventRoutes": [
+    { "SinkName": "TelemetryKafka", "EventFormat": "Telemetry" },
+    { "SinkName": "TelemetryAnalytics", "EventFormat": "Telemetry" },
+    { "SinkName": "TelemetryArchive", "EventFormat": "Telemetry" },
+    { "SinkName": "IoTMqtt", "EventFormat": "Telemetry" }
+  ]
 }
 ```
 
 ### Multiple Sink Routing
 
-Route the same telemetry to multiple sinks for different purposes:
+Route the same telemetry to several sinks for different purposes — Kafka for real-time
+consumers, Kusto for analytics, PostgreSQL for a replayable archive, MQTT for IoT integration:
 
-```yaml
-EventRoutes:
-  # Send all telemetry to Kafka for real-time processing
-  - eventType: "Telemetry"
-    sink: "RealTimeKafka"
-  - eventType: "ComponentTelemetry"
-    sink: "RealTimeKafka"
-
-  # Send all telemetry to Kusto for analytics
-  - eventType: "Telemetry"
-    sink: "AnalyticsKusto"
-  - eventType: "ComponentTelemetry"
-    sink: "AnalyticsKusto"
-
-  # Send only component telemetry to MQTT for IoT integration
-  - eventType: "ComponentTelemetry"
-    sink: "IoTMqtt"
+```json
+{
+  "EventRoutes": [
+    { "SinkName": "RealTimeKafka", "EventFormat": "Telemetry" },
+    { "SinkName": "AnalyticsKusto", "EventFormat": "Telemetry" },
+    { "SinkName": "ArchivePostgres", "EventFormat": "Telemetry" },
+    { "SinkName": "IoTMqtt", "EventFormat": "Telemetry" }
+  ]
+}
 ```
+
+`Postgres` and `Kusto` persist telemetry in a dedicated table (`adt_telemetry_events` /
+`AdtTelemetryEvents`), one row per message with the payload kept intact. See
+[Data History with PostgreSQL / TimescaleDB](./data-history-postgres#adt_telemetry_events) or
+[Data History with Azure Data Explorer](./data-history-kusto#adttelemetryevents). A `DataHistory`
+route alone does **not** archive telemetry.
 
 ## Advanced Scenarios
 

@@ -11,7 +11,7 @@ Telemetry in AgeDigitalTwins provides:
 
 - **Real-time Publishing**: Send telemetry data immediately without waiting for database commits
 - **Component-specific Telemetry**: Publish telemetry for specific digital twin components
-- **Event Routing**: Route telemetry events to configured sinks (Kafka, Azure Data Explorer, MQTT)
+- **Event Routing**: Route telemetry events to configured sinks (Kafka, Azure Data Explorer, MQTT, PostgreSQL)
 - **Azure Digital Twins Compatibility**: Uses the same API patterns as Azure Digital Twins
 - **High Performance**: Built on PostgreSQL NOTIFY/LISTEN for minimal latency
 
@@ -76,7 +76,7 @@ Telemetry events follow the CloudEvents specification and are routed through the
 ```json
 {
   "specversion": "1.0",
-  "type": "Konnektr.DigitalTwins.Telemetry",
+  "type": "Konnektr.IoT.Telemetry",
   "source": "https://your-adt-instance/",
   "id": "12345678-1234-1234-1234-123456789012",
   "time": "2023-01-01T12:00:00Z",
@@ -95,7 +95,7 @@ Telemetry events follow the CloudEvents specification and are routed through the
 ```json
 {
   "specversion": "1.0",
-  "type": "Konnektr.DigitalTwins.Component.Telemetry",
+  "type": "Konnektr.IoT.Telemetry",
   "source": "https://your-adt-instance/",
   "id": "12345678-1234-1234-1234-123456789012",
   "time": "2023-01-01T12:00:00Z",
@@ -112,17 +112,24 @@ Telemetry events follow the CloudEvents specification and are routed through the
 
 ## Event Routing for Telemetry
 
-Telemetry events can be routed to the same sinks as lifecycle events. Configure telemetry routing in your event configuration:
+Telemetry events can be routed to the same sinks as lifecycle events. Routing is configured by
+`EventFormat`: `DataHistory` selects twin/relationship changes and `Telemetry` selects only
+telemetry. Add a `Telemetry` route to a `Postgres` or `Kusto` sink to persist readings; without
+one the messages remain ephemeral.
 
 ```yaml
 eventRoutes:
-  - eventType: Telemetry
-    sink: InfluxDbSink
-  - eventType: ComponentTelemetry
-    sink: KafkaSink
-  - eventType: Telemetry
-    sink: MqttSink
+  - sinkName: ArchivePostgres
+    eventFormat: Telemetry
+  - sinkName: AnalyticsKusto
+    eventFormat: Telemetry
+  - sinkName: RealTimeKafka
+    eventFormat: Telemetry
 ```
+
+See [Working with Telemetry](../how-to-guides/working-with-telemetry#telemetry-event-routing) and
+the [PostgreSQL data history guide](../how-to-guides/data-history-postgres#adt_telemetry_events)
+for the archived table schema.
 
 ## Performance Considerations
 
@@ -149,7 +156,7 @@ The telemetry system is designed for high throughput:
 | -------------- | -------------------------------- | -------------------------------- |
 | **Purpose**    | Time-series data, measurements   | Entity creation/updates/deletion |
 | **Delivery**   | PostgreSQL NOTIFY/LISTEN         | PostgreSQL logical replication   |
-| **Durability** | Ephemeral (not persisted)        | Durable (replicated)             |
+| **Durability** | Ephemeral by default; archived by a `Telemetry` route to Postgres/Kusto | Durable (replicated) |
 | **Latency**    | Minimal (immediate)              | Near real-time                   |
 | **Use Cases**  | Sensor data, metrics, monitoring | State changes, auditing          |
 | **Volume**     | High frequency                   | Lower frequency                  |
